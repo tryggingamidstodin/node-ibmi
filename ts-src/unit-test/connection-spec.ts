@@ -1,5 +1,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import {
   createConnection,
   createPoolConnection,
@@ -394,5 +397,188 @@ describe('Connection & Pool', () => {
     assert.equal(state.committed, 1)
     assert.equal(state.rolledBack, 1)
     assert.equal(state.closed, 2)
+  })
+
+  it('accepts interface-typed rows in insertList and rejects invalid property types', async () => {
+    interface Row {
+      NAME: string
+      STAMP: Date
+    }
+    const { conn, state } = createMockOdbcConnection({
+      async query(sql, params) {
+        state.queries.push({ sql, params })
+        return makeResult([{ ID: 123 }]) as any
+      },
+    })
+    const db = createConnection(conn, logger)
+    const rows: Row[] = [{ NAME: 'iface', STAMP: new Date(2024, 0, 15, 10, 0) }]
+    const ids = await db.insertList('USERS', 'ID', rows)
+    assert.deepEqual(ids, [123])
+
+    interface BadRow {
+      NAME: { nested: true }
+    }
+    const badRows: BadRow[] = []
+    // @ts-expect-error property type is not a valid Param
+    await db.insertList('USERS', 'ID', badRows)
+  })
+
+  it('returns empty array for empty batchUpdate', async () => {
+    const { conn, state } = createMockOdbcConnection()
+    const db = createConnection(conn, logger)
+    const res = await db.batchUpdate('INSERT INTO USERS (NAME) VALUES (?)', [])
+    assert.deepEqual(res, [])
+    assert.equal(state.preparedSql.length, 0)
+    assert.equal(state.queries.length, 0)
+  })
+
+  it('wraps batchUpdate errors in Db2OdbcError and closes statement', async () => {
+    let stmtClosed = 0
+    const { conn } = createMockOdbcConnection({
+      async createStatement() {
+        return {
+          async prepare() {},
+          async bind() {},
+          async execute() {
+            throw new Error('data exception: invalid datetime format')
+          },
+          async close() {
+            stmtClosed++
+          },
+        }
+      },
+    })
+    const db = createConnection(conn, logger)
+    const sql = 'INSERT INTO USERS (NAME, START) VALUES (?, ?)'
+    const params = [['foo', 'bad-date']]
+
+    await assert.rejects(
+      () => db.batchUpdate(sql, params),
+      (err: unknown) => {
+        assert.ok(err instanceof Db2OdbcError)
+        assert.equal(err.message, 'data exception: invalid datetime format')
+        assert.equal(err.sql, sql)
+        assert.deepEqual(err.params, params)
+        return true
+      },
+    )
+    assert.equal(stmtClosed, 1)
+  })
+
+  it('supports execute() with asArray, asStream, and early close()', async () => {
+    const { conn, state } = createMockOdbcConnection()
+    const db = createConnection(conn, logger)
+
+    const stmt1 = await db.execute('SELECT ID, NAME FROM USERS')
+    const arr = await stmt1.asArray<{ ID: number; NAME: string }>()
+    assert.deepEqual(arr, [
+      { ID: 1, NAME: 'Alice' },
+      { ID: 2, NAME: 'Bob' },
+    ])
+    assert.equal(state.cursorClosed, 1)
+
+    const stmt2 = await db.execute('SELECT ID, NAME FROM USERS')
+    const rows: unknown[] = []
+    for await (const row of stmt2.asStream()) {
+      rows.push(row)
+    }
+    assert.deepEqual(rows, [
+      { ID: 1, NAME: 'Alice' },
+      { ID: 2, NAME: 'Bob' },
+    ])
+    assert.equal(state.cursorClosed, 2)
+
+    const stmt3 = await db.execute('SELECT ID, NAME FROM USERS')
+    await stmt3.close()
+    await stmt3.close()
+    assert.equal(state.cursorClosed, 3)
+  })
+
+  it('releases pooled connection when execute() or createReadStream() fails', async () => {
+    const { conn, state } = createMockOdbcConnection({
+      async query() {
+        throw new Error('syntax error')
+      },
+    })
+    const mockPool: OdbcPoolLike = {
+      async connect() {
+        return conn
+      },
+      async query() {
+        return makeResult([]) as any
+      },
+      async close() {},
+    }
+    const db = createPoolConnection(mockPool, logger)
+
+    await assert.rejects(
+      () => db.execute('SELECT * FROM BAD-SQL'),
+      (err: unknown) => {
+        assert.ok(err instanceof Db2OdbcError)
+        assert.equal(err.sql, 'SELECT * FROM BAD-SQL')
+        return true
+      },
+    )
+    assert.equal(state.closed, 1)
+
+    const stream = db.createReadStream('SELECT * FROM BAD-SQL', ['a'])
+    stream.resume()
+    const [err] = await once(stream, 'error')
+    assert.ok(err instanceof Db2OdbcError)
+    assert.equal(err.sql, 'SELECT * FROM BAD-SQL')
+    assert.deepEqual(err.params, ['a'])
+    assert.equal(state.closed, 2)
+  })
+
+  it('pipes Readable into createWriteStream via stream pipeline', async () => {
+    const { conn, state } = createMockOdbcConnection()
+    const db = createConnection(conn, logger)
+
+    let c = 97
+    const dataStream = new Readable({
+      objectMode: true,
+      read() {
+        if (c > 122) {
+          this.push(null)
+          return
+        }
+        this.push([String.fromCharCode(c++)])
+      },
+    })
+
+    const ws = db.createWriteStream('INSERT INTO USERS (NAME) VALUES (?)', {
+      bufferSize: 10,
+    })
+    await pipeline(dataStream, ws)
+    assert.equal(state.boundParams.length, 26)
+    assert.equal(state.preparedSql.length, 3)
+  })
+
+  it('supports batchUpdate inside a transaction and closes connection/pool', async () => {
+    const { conn, state } = createMockOdbcConnection()
+    let poolClosed = 0
+    const mockPool: OdbcPoolLike = {
+      async connect() {
+        return conn
+      },
+      async query() {
+        return makeResult([]) as any
+      },
+      async close() {
+        poolClosed++
+      },
+    }
+    const db = createPoolConnection(mockPool, logger)
+
+    const counts = await db.transaction((tx) =>
+      tx.batchUpdate('INSERT INTO USERS (NAME) VALUES (?)', [['Foo'], ['Bar']]),
+    )
+    assert.deepEqual(counts, [1, 1])
+    assert.equal(state.began, 1)
+    assert.equal(state.committed, 1)
+    assert.equal(state.closed, 1)
+
+    await db.close()
+    assert.equal(poolClosed, 1)
   })
 })

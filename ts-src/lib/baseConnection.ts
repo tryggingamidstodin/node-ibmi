@@ -195,7 +195,7 @@ export function createBaseConnection(
       }
     },
 
-    insertList<T extends Record<string, Param>>(
+    insertList<T extends { [K in keyof T]: Param }>(
       tableName: string,
       idColumn: string,
       rows: T[],

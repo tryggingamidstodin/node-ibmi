@@ -117,7 +117,7 @@ export interface BaseConnection {
   update: (sql: string, params?: Param[]) => Promise<number>
   batchUpdate: (sql: string, paramsList: Param[][]) => Promise<number[]>
   insertAndGetId: (sql: string, params?: Param[]) => Promise<number>
-  insertList: <T extends Record<string, Param>>(
+  insertList: <T extends { [K in keyof T]: Param }>(
     tableName: string,
     idColumn: string,
     rows: T[],

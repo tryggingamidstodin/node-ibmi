@@ -19,33 +19,47 @@ export class Db2ReadStream extends Readable {
   private buffer: unknown[] = []
   private reading = false
   private cursorClosed = false
+  private closePromise: Promise<void> | null = null
 
   constructor(options: Db2ReadStreamOptions) {
     super({ objectMode: true })
     this.cursorPromise = options.cursorPromise
+    this.cursorPromise.catch(() => {})
     this.trim = options.trim
     this.logger = options.logger
     this.onClose = options.onClose
   }
 
-  private async closeCursor(): Promise<void> {
-    if (this.cursorClosed) {
-      return
+  private closeCursor(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise
     }
     this.cursorClosed = true
-    try {
-      if (this.cursor) {
-        await this.cursor.close()
+    this.closePromise = (async () => {
+      let cursor = this.cursor
+      if (!cursor) {
+        try {
+          cursor = await this.cursorPromise
+          this.cursor = cursor
+        } catch {
+          // Query/acquire failed; do not log as a close failure
+        }
       }
-    } catch (err) {
-      this.logger.warn({ err }, 'Error closing ODBC cursor')
-    } finally {
-      if (this.onClose) {
-        await this.onClose().catch((err) => {
-          this.logger.warn({ err }, 'Error releasing ODBC connection')
-        })
+      try {
+        if (cursor) {
+          await cursor.close()
+        }
+      } catch (err) {
+        this.logger.warn({ err }, 'Error closing ODBC cursor')
+      } finally {
+        if (this.onClose) {
+          await this.onClose().catch((err) => {
+            this.logger.warn({ err }, 'Error releasing ODBC connection')
+          })
+        }
       }
-    }
+    })()
+    return this.closePromise
   }
 
   override _read(): void {
@@ -75,6 +89,9 @@ export class Db2ReadStream extends Readable {
           return
         }
         const chunk = await this.cursor.fetch()
+        if (this.cursorClosed) {
+          return
+        }
         if (!chunk || chunk.length === 0) {
           await this.closeCursor()
           this.push(null)
@@ -86,6 +103,9 @@ export class Db2ReadStream extends Readable {
       }
 
       while (this.buffer.length > 0) {
+        if (this.cursorClosed) {
+          return
+        }
         const row = this.buffer.shift()
         const canContinue = this.push(row)
         if (!canContinue) {

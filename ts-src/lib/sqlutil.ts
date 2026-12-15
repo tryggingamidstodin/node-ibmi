@@ -1,16 +1,13 @@
 import { BaseConnection, Param } from './types.js'
 
-function recordToValues(record: Record<string, unknown>): string {
+function recordToValues(record: object): string {
   const placeholders = Object.keys(record)
     .map(() => '?')
     .join(', ')
   return `(${placeholders})`
 }
 
-export function toInsertSql(
-  tableName: string,
-  records: Record<string, unknown>[],
-): string {
+export function toInsertSql(tableName: string, records: object[]): string {
   if (records.length === 0) {
     throw new Error('Cannot build INSERT SQL for an empty record list')
   }
@@ -20,7 +17,9 @@ export function toInsertSql(
     .join(', ')}`
 }
 
-export async function insertListInOneStatement<T extends Record<string, Param>>(
+export async function insertListInOneStatement<
+  T extends { [K in keyof T]: Param },
+>(
   connection: Pick<BaseConnection, 'query'>,
   tableName: string,
   idColumn: string,
@@ -32,7 +31,7 @@ export async function insertListInOneStatement<T extends Record<string, Param>>(
   const sql = `SELECT ${idColumn} FROM NEW TABLE(${toInsertSql(tableName, rows)})`
   const params: Param[] = []
   for (const record of rows) {
-    params.push(...Object.values<Param>(record))
+    params.push(...(Object.values(record) as Param[]))
   }
   const idList = await connection.query<Record<string, unknown>>(sql, params)
   const upperCol = idColumn.toUpperCase()
