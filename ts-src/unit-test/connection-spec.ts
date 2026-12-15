@@ -1,0 +1,398 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  createConnection,
+  createPoolConnection,
+  Db2OdbcError,
+  OdbcConnectionLike,
+  OdbcCursorLike,
+  OdbcPoolLike,
+  OdbcResultLike,
+  OdbcStatementLike,
+} from '../index.js'
+import { createDefaultLogger } from '../lib/logger.js'
+
+function makeResult<T>(
+  rows: T[],
+  meta: { count?: number; columns?: OdbcResultLike['columns'] } = {},
+): OdbcResultLike<T> {
+  const arr = [...rows] as OdbcResultLike<T>
+  if (meta.count !== undefined) arr.count = meta.count
+  if (meta.columns !== undefined) arr.columns = meta.columns
+  return arr
+}
+
+function createMockCursor<T>(
+  chunks: OdbcResultLike<T>[],
+  onClose?: () => void,
+): OdbcCursorLike<T> {
+  let index = 0
+  const cursor: OdbcCursorLike<T> = {
+    noData: false,
+    async fetch() {
+      if (index >= chunks.length) {
+        cursor.noData = true
+        return makeResult<T>([])
+      }
+      const chunk = chunks[index++]
+      if (index >= chunks.length) {
+        cursor.noData = true
+      }
+      return chunk
+    },
+    async close() {
+      onClose?.()
+    },
+  }
+  return cursor
+}
+
+interface MockConnectionState {
+  queries: Array<{ sql: string; params?: unknown[]; options?: unknown }>
+  preparedSql: string[]
+  boundParams: unknown[][]
+  began: number
+  committed: number
+  rolledBack: number
+  closed: number
+  cursorClosed: number
+}
+
+function createMockOdbcConnection(
+  overrides: Partial<OdbcConnectionLike> = {},
+): { conn: OdbcConnectionLike; state: MockConnectionState } {
+  const state: MockConnectionState = {
+    queries: [],
+    preparedSql: [],
+    boundParams: [],
+    began: 0,
+    committed: 0,
+    rolledBack: 0,
+    closed: 0,
+    cursorClosed: 0,
+  }
+
+  const conn: OdbcConnectionLike = {
+    async query(sql, params, options) {
+      state.queries.push({ sql, params, options })
+      if (options?.cursor) {
+        return createMockCursor(
+          [
+            makeResult([{ ID: 1, NAME: 'Alice   ' }], {
+              columns: [
+                {
+                  name: 'ID',
+                  dataType: 4,
+                  columnSize: 10,
+                  decimalDigits: 0,
+                  nullable: false,
+                },
+                {
+                  name: 'NAME',
+                  dataType: 1,
+                  columnSize: 20,
+                  decimalDigits: 0,
+                  nullable: true,
+                },
+              ],
+            }),
+            makeResult([{ ID: 2, NAME: 'Bob     ' }]),
+          ],
+          () => {
+            state.cursorClosed++
+          },
+        ) as any
+      }
+      if (sql.includes('IDENTITY_VAL_LOCAL()')) {
+        return makeResult([{ ID: 99 }]) as any
+      }
+      return makeResult([{ ID: 1, NAME: 'Alice   ' }], { count: 1 }) as any
+    },
+    async createStatement() {
+      const stmt: OdbcStatementLike = {
+        async prepare(sql) {
+          state.preparedSql.push(sql)
+        },
+        async bind(params) {
+          state.boundParams.push(params)
+        },
+        async execute() {
+          return makeResult([], { count: 1 })
+        },
+        async close() {},
+      }
+      return stmt
+    },
+    async callProcedure(_catalog, _schema, _name, _params) {
+      return makeResult([{ OUT_VAL: 'OK   ' }]) as any
+    },
+    async beginTransaction() {
+      state.began++
+    },
+    async commit() {
+      state.committed++
+    },
+    async rollback() {
+      state.rolledBack++
+    },
+    async close() {
+      state.closed++
+    },
+    ...overrides,
+  }
+
+  return { conn, state }
+}
+
+describe('Connection & Pool', () => {
+  const logger = createDefaultLogger()
+
+  it('executes query with trailing whitespace trimming by default', async () => {
+    const { conn, state } = createMockOdbcConnection()
+    const db = createConnection(conn, logger)
+
+    const rows = await db.query<{ ID: number; NAME: string }>(
+      'SELECT ID, NAME FROM USERS WHERE ID = ?',
+      [1],
+    )
+    assert.deepEqual(rows, [{ ID: 1, NAME: 'Alice' }])
+    assert.deepEqual(state.queries[0].params, [1])
+
+    const untrimmed = await db.query<{ ID: number; NAME: string }>(
+      'SELECT ID, NAME FROM USERS WHERE ID = ?',
+      [1],
+      { trim: false },
+    )
+    assert.deepEqual(untrimmed, [{ ID: 1, NAME: 'Alice   ' }])
+  })
+
+  it('wraps ODBC errors in Db2OdbcError with sql, params, and odbcErrors', async () => {
+    const odbcErr = Object.assign(new Error('ODBC failure'), {
+      odbcErrors: [
+        {
+          state: '42S02',
+          code: -204,
+          message: 'USERS in MYLIB type *FILE not found.',
+        },
+      ],
+    })
+    const { conn } = createMockOdbcConnection({
+      async query() {
+        throw odbcErr
+      },
+    })
+    const db = createConnection(conn, logger)
+
+    await assert.rejects(
+      () => db.query('SELECT * FROM USERS WHERE ID = ?', [42]),
+      (err: unknown) => {
+        assert.ok(err instanceof Db2OdbcError)
+        assert.equal(err.sql, 'SELECT * FROM USERS WHERE ID = ?')
+        assert.deepEqual(err.params, [42])
+        assert.equal(err.odbcErrors.length, 1)
+        assert.equal(err.odbcErrors[0].state, '42S02')
+        assert.equal(err.odbcErrors[0].code, -204)
+        assert.match(err.message, /42S02/)
+        return true
+      },
+    )
+  })
+
+  it('executes update and returns affected row count', async () => {
+    const { conn } = createMockOdbcConnection({
+      async query() {
+        return makeResult([], { count: 3 }) as any
+      },
+    })
+    const db = createConnection(conn, logger)
+    const updated = await db.update('UPDATE USERS SET ACTIVE = ?', [true])
+    assert.equal(updated, 3)
+  })
+
+  it('executes batchUpdate using prepared statements when available', async () => {
+    const { conn, state } = createMockOdbcConnection()
+    const db = createConnection(conn, logger)
+
+    const counts = await db.batchUpdate('INSERT INTO USERS (NAME) VALUES (?)', [
+      ['Alice'],
+      ['Bob'],
+    ])
+    assert.deepEqual(counts, [1, 1])
+    assert.deepEqual(state.preparedSql, ['INSERT INTO USERS (NAME) VALUES (?)'])
+    assert.deepEqual(state.boundParams, [['Alice'], ['Bob']])
+  })
+
+  it('executes batchUpdate using query fallback when createStatement is absent', async () => {
+    const { conn, state } = createMockOdbcConnection({
+      createStatement: undefined,
+    })
+    const db = createConnection(conn, logger)
+
+    const counts = await db.batchUpdate('INSERT INTO USERS (NAME) VALUES (?)', [
+      ['Alice'],
+      ['Bob'],
+    ])
+    assert.deepEqual(counts, [1, 1])
+    assert.equal(state.queries.length, 2)
+  })
+
+  it('runs insertAndGetId on a single pooled connection and releases it', async () => {
+    const { conn, state } = createMockOdbcConnection()
+    let connectCount = 0
+    const mockPool: OdbcPoolLike = {
+      async connect() {
+        connectCount++
+        return conn
+      },
+      async query() {
+        return makeResult([]) as any
+      },
+      async close() {},
+    }
+
+    const db = createPoolConnection(mockPool, logger)
+    const id = await db.insertAndGetId('INSERT INTO USERS (NAME) VALUES (?)', [
+      'Alice',
+    ])
+
+    assert.equal(id, 99)
+    assert.equal(connectCount, 1)
+    assert.equal(state.queries.length, 2)
+    assert.equal(state.closed, 1)
+  })
+
+  it('inserts multiple rows via insertList using NEW TABLE', async () => {
+    const { conn, state } = createMockOdbcConnection({
+      async query(sql, params) {
+        state.queries.push({ sql, params })
+        return makeResult([{ ID: 10 }, { ID: 11 }]) as any
+      },
+    })
+    const db = createConnection(conn, logger)
+
+    const ids = await db.insertList('USERS', 'ID', [
+      { NAME: 'Alice' },
+      { NAME: 'Bob' },
+    ])
+    assert.deepEqual(ids, [10, 11])
+    assert.equal(
+      state.queries[0].sql,
+      'SELECT ID FROM NEW TABLE(INSERT INTO USERS (NAME) VALUES (?), (?))',
+    )
+    assert.deepEqual(state.queries[0].params, ['Alice', 'Bob'])
+  })
+
+  it('streams rows via createReadStream and closes cursor & pooled connection', async () => {
+    const { conn, state } = createMockOdbcConnection()
+    const mockPool: OdbcPoolLike = {
+      async connect() {
+        return conn
+      },
+      async query() {
+        return makeResult([]) as any
+      },
+      async close() {},
+    }
+
+    const db = createPoolConnection(mockPool, logger)
+    const stream = db.createReadStream('SELECT ID, NAME FROM USERS')
+    const rows: unknown[] = []
+    for await (const row of stream) {
+      rows.push(row)
+    }
+
+    assert.deepEqual(rows, [
+      { ID: 1, NAME: 'Alice' },
+      { ID: 2, NAME: 'Bob' },
+    ])
+    assert.equal(state.cursorClosed, 1)
+    assert.equal(state.closed, 1)
+  })
+
+  it('supports execute() with asIterable and metadata', async () => {
+    const { conn, state } = createMockOdbcConnection()
+    const db = createConnection(conn, logger)
+
+    const stmt = await db.execute('SELECT ID, NAME FROM USERS')
+    const rows: unknown[] = []
+    for await (const row of stmt.asIterable()) {
+      rows.push(row)
+    }
+
+    assert.deepEqual(rows, [
+      { ID: 1, NAME: 'Alice' },
+      { ID: 2, NAME: 'Bob' },
+    ])
+    assert.equal(stmt.metadata().length, 2)
+    assert.equal(stmt.metadata()[0].name, 'ID')
+    assert.equal(state.cursorClosed, 1)
+  })
+
+  it('buffers and flushes rows in createWriteStream', async () => {
+    const { conn, state } = createMockOdbcConnection()
+    const db = createConnection(conn, logger)
+
+    const ws = db.createWriteStream('INSERT INTO USERS (NAME) VALUES (?)', {
+      bufferSize: 2,
+    })
+
+    await new Promise<void>((resolve, reject) => {
+      ws.on('finish', resolve)
+      ws.on('error', reject)
+      ws.write(['Alice'])
+      ws.write(['Bob'])
+      ws.write(['Charlie'])
+      ws.end()
+    })
+
+    assert.equal(state.boundParams.length, 3)
+    assert.equal(state.preparedSql.length, 2)
+  })
+
+  it('calls stored procedures via callProcedure', async () => {
+    const { conn } = createMockOdbcConnection()
+    const db = createConnection(conn, logger)
+
+    const res = await db.callProcedure<{ OUT_VAL: string }>('MYLIB', 'MYPROC', [
+      'arg1',
+    ])
+    assert.deepEqual(res, [{ OUT_VAL: 'OK' }])
+  })
+
+  it('commits transactions on success and rolls back on error (releasing pooled connection)', async () => {
+    const { conn, state } = createMockOdbcConnection()
+    const mockPool: OdbcPoolLike = {
+      async connect() {
+        return conn
+      },
+      async query() {
+        return makeResult([]) as any
+      },
+      async close() {},
+    }
+
+    const db = createPoolConnection(mockPool, logger)
+
+    const result = await db.transaction(async (tx) => {
+      await tx.update('UPDATE USERS SET NAME = ?', ['Alice'])
+      return 'done'
+    })
+    assert.equal(result, 'done')
+    assert.equal(state.began, 1)
+    assert.equal(state.committed, 1)
+    assert.equal(state.rolledBack, 0)
+    assert.equal(state.closed, 1)
+
+    await assert.rejects(
+      () =>
+        db.transaction(async () => {
+          throw new Error('boom')
+        }),
+      /boom/,
+    )
+    assert.equal(state.began, 2)
+    assert.equal(state.committed, 1)
+    assert.equal(state.rolledBack, 1)
+    assert.equal(state.closed, 2)
+  })
+})

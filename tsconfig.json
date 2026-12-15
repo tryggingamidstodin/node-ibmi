@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "noUnusedLocals": true,
+    "declaration": true,
+    "noUnusedParameters": true,
+    "strict": true,
+    "target": "ES2022",
+    "lib": ["ES2022", "ESNext.Disposable"],
+    "types": ["node"],
+    "removeComments": true,
+    "preserveConstEnums": true,
+    "rootDir": "ts-src",
+    "outDir": "dist",
+    "sourceMap": true
+  },
+  "include": ["ts-src/**/*.ts"],
+  "exclude": ["node_modules", "dist"],
+  "compileOnSave": true
+}

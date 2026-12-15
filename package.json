@@ -1,0 +1,55 @@
+{
+  "name": "node-db2-odbc",
+  "version": "0.1.0",
+  "description": "IBM i / DB2 ODBC client for Node.js (no Java required)",
+  "keywords": [
+    "typescript",
+    "javascript",
+    "as400",
+    "ibmi",
+    "ibm",
+    "db2",
+    "odbc"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "build-dev": "tsc --watch",
+    "ci": "npm run typecheck && npm run lint && npm run format-verify && npm run clean && npm run build && npm run test",
+    "clean": "rm -rf dist",
+    "format": "prettier --write ./ts-src/**/*.ts",
+    "format-verify": "prettier --check ./ts-src/**/*.ts",
+    "integration-test": "node --enable-source-maps --test --test-timeout=20000 --test-concurrency=1 \"dist/integration-test/**/*-spec.js\"",
+    "lint": "eslint ts-src/**/*.ts",
+    "test": "node --enable-source-maps --test --test-timeout=5000 \"dist/unit-test/**/*-spec.js\"",
+    "test-dev": "node --test --watch \"dist/unit-test/**/*-spec.js\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "odbc": "^2.4.9"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.6.6",
+    "eslint": "^10.14.0",
+    "globals": "^17.14.0",
+    "prettier": "^3.10.1",
+    "typescript": "~6.0",
+    "typescript-eslint": "^8.67.0"
+  },
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  }
+}

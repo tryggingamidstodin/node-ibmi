@@ -1,0 +1,67 @@
+import { createConnection, createPoolConnection } from './lib/connection.js'
+import { buildConnectionString } from './lib/connectionString.js'
+import { Db2OdbcError } from './lib/handleError.js'
+import { createDefaultLogger, type Logger } from './lib/logger.js'
+import { loadOdbcDriver, type OdbcPoolConfig } from './lib/odbcAdapter.js'
+import type {
+  Connection,
+  ConnectionConfig,
+  Db2OdbcOptions,
+  PoolConfig,
+} from './lib/types.js'
+
+export {
+  buildConnectionString,
+  createConnection,
+  createPoolConnection,
+  Db2OdbcError,
+}
+export type { Logger }
+export * from './lib/types.js'
+export type {
+  OdbcConnectionLike,
+  OdbcCursorLike,
+  OdbcDriver,
+  OdbcPoolConfig,
+  OdbcPoolLike,
+  OdbcResultLike,
+  OdbcStatementLike,
+} from './lib/odbcAdapter.js'
+
+export async function connect(
+  config: ConnectionConfig = {},
+  options: Db2OdbcOptions = {},
+): Promise<Connection> {
+  const driver = await loadOdbcDriver()
+  const connectionString = buildConnectionString(config)
+  const odbcConn = await driver.connect(connectionString)
+  return createConnection(odbcConn, options.logger ?? createDefaultLogger())
+}
+
+export async function pool(
+  config: PoolConfig = {},
+  options: Db2OdbcOptions = {},
+): Promise<Connection> {
+  const driver = await loadOdbcDriver()
+  const connectionString = buildConnectionString(config)
+  const poolConfig: OdbcPoolConfig = {
+    connectionString,
+    ...(config.initialSize !== undefined && { initialSize: config.initialSize }),
+    ...(config.incrementSize !== undefined && {
+      incrementSize: config.incrementSize,
+    }),
+    ...(config.maxSize !== undefined && { maxSize: config.maxSize }),
+    ...(config.shrink !== undefined && { shrink: config.shrink }),
+    ...(config.connectionTimeout !== undefined && {
+      connectionTimeout: config.connectionTimeout,
+    }),
+    ...(config.loginTimeout !== undefined && {
+      loginTimeout: config.loginTimeout,
+    }),
+    ...(config.reuseConnections !== undefined && {
+      reuseConnections: config.reuseConnections,
+    }),
+  }
+  const odbcPool = await driver.pool(poolConfig)
+  return createPoolConnection(odbcPool, options.logger ?? createDefaultLogger())
+}
