@@ -1,6 +1,6 @@
 import { BLOB, CLOB, Param } from './types.js'
 
-export type OdbcParam = string | number | null
+export type OdbcParam = string | number | Buffer | null
 
 function isClob(v: unknown): v is CLOB {
   return (
@@ -34,15 +34,15 @@ export function normalizeParam(value: Param): OdbcParam {
     return value.toString()
   }
   if (Buffer.isBuffer(value)) {
-    return value.toString('utf8')
+    return value
   }
   if (isClob(value)) {
     return value.value
   }
   if (isBlob(value)) {
     return Buffer.isBuffer(value.value)
-      ? value.value.toString('utf8')
-      : value.value
+      ? value.value
+      : Buffer.from(value.value, 'base64')
   }
   return value
 }

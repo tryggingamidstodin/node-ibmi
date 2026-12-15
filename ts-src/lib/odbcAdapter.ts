@@ -72,8 +72,16 @@ export interface OdbcPoolLike {
   close: () => Promise<void>
 }
 
+export interface OdbcConnectionConfig {
+  connectionString: string
+  connectionTimeout?: number
+  loginTimeout?: number
+}
+
 export interface OdbcDriver {
-  connect: (connectionString: string) => Promise<OdbcConnectionLike>
+  connect: (
+    config: string | OdbcConnectionConfig,
+  ) => Promise<OdbcConnectionLike>
   pool: (config: string | OdbcPoolConfig) => Promise<OdbcPoolLike>
 }
 

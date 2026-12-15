@@ -3,6 +3,7 @@ import { buildConnectionString } from './lib/connectionString.js'
 import { Db2OdbcError } from './lib/handleError.js'
 import { createDefaultLogger, type Logger } from './lib/logger.js'
 import { loadOdbcDriver, type OdbcPoolConfig } from './lib/odbcAdapter.js'
+import { createOdbcPool } from './lib/pool.js'
 import type {
   Connection,
   ConnectionConfig,
@@ -13,12 +14,14 @@ import type {
 export {
   buildConnectionString,
   createConnection,
+  createOdbcPool,
   createPoolConnection,
   Db2OdbcError,
 }
 export type { Logger }
 export * from './lib/types.js'
 export type {
+  OdbcConnectionConfig,
   OdbcConnectionLike,
   OdbcCursorLike,
   OdbcDriver,
@@ -44,6 +47,7 @@ export async function pool(
 ): Promise<Connection> {
   const driver = await loadOdbcDriver()
   const connectionString = buildConnectionString(config)
+  const logger = options.logger ?? createDefaultLogger()
   const poolConfig: OdbcPoolConfig = {
     connectionString,
     ...(config.initialSize !== undefined && { initialSize: config.initialSize }),
@@ -62,6 +66,6 @@ export async function pool(
       reuseConnections: config.reuseConnections,
     }),
   }
-  const odbcPool = await driver.pool(poolConfig)
-  return createPoolConnection(odbcPool, options.logger ?? createDefaultLogger())
+  const odbcPool = await createOdbcPool(driver, poolConfig, logger)
+  return createPoolConnection(odbcPool, logger)
 }

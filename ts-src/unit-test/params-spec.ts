@@ -17,16 +17,21 @@ describe('params utilities', () => {
     assert.equal(normalizeParam(false), 0)
     assert.equal(normalizeParam(1234567890123456789n), '1234567890123456789')
     assert.equal(normalizeParam(date), '2026-01-15 10:20:30.123')
-    assert.equal(normalizeParam(Buffer.from('abc')), 'abc')
+    const buf = Buffer.from('abc')
+    assert.equal(normalizeParam(buf), buf)
     assert.equal(
       normalizeParam({ type: 'CLOB', value: 'long text' }),
       'long text',
     )
-    assert.equal(
-      normalizeParam({ type: 'BLOB', value: Buffer.from('bin') }),
-      'bin',
+    const blobBuf = Buffer.from('bin')
+    assert.equal(normalizeParam({ type: 'BLOB', value: blobBuf }), blobBuf)
+    assert.deepEqual(
+      normalizeParam({
+        type: 'BLOB',
+        value: Buffer.from('raw').toString('base64'),
+      }),
+      Buffer.from('raw'),
     )
-    assert.equal(normalizeParam({ type: 'BLOB', value: 'raw' }), 'raw')
   })
 
   it('normalizes parameter arrays', () => {
