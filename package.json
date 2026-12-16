@@ -12,6 +12,10 @@
     "odbc"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tryggingamidstodin/node-ibmi.git"
+  },
   "type": "module",
   "exports": {
     ".": {
