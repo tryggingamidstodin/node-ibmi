@@ -207,10 +207,39 @@ describe('RPG Program Calls (defineProgram / pgm)', () => {
 
     const res = await getIsk({ mynt: 'Kr.' })
     assert.deepEqual(res, { mynt: 'ISK' })
-    assert.equal(calls.length, 1)
+    assert.equal(calls.length, 2)
     assert.equal(calls[0].sql, 'CALL QXMLSERV.IPLUGR512K(?, ?, ?)')
+    assert.match(String(calls[0].params?.[0]), /^\/tmp\/node_ibmi_/)
+    assert.equal(calls[0].params?.[1], '*sbmjob *cdata *call(3/kill)')
+    assert.equal(calls[1].params?.[0], calls[0].params?.[0])
+    assert.equal(calls[1].params?.[1], '*immed')
+
+    // timeout <= 0 uses stateless *here mode without IPC cleanup
+    calls.length = 0
+    const resNoTimeout = await getIsk({ mynt: 'Kr.' }, 0)
+    assert.deepEqual(resNoTimeout, { mynt: 'ISK' })
+    assert.equal(calls.length, 1)
     assert.equal(calls[0].params?.[0], '*na')
     assert.equal(calls[0].params?.[1], '*here *cdata')
+  })
+
+  it('maps truncated XMLSERVICE *call(N/kill) response to OperationalError timeout', async () => {
+    const conn = createMockConn({
+      query: async () => makeResult([{ OUT151: '<xmlservice>' }]) as any,
+    })
+
+    const db = createConnection(conn, logger)
+    const hang = db.pgm('DTQHANG', [{ name: 'strengur', size: 7 }], 'WTMEXC')
+
+    await assert.rejects(
+      () => hang({ strengur: 'abcd123' }, 3),
+      (err: unknown) => {
+        assert.ok(isOops(err))
+        assert.equal(err.category, 'OperationalError')
+        assert.match(err.message, /Program WTMEXC\/DTQHANG timed out after 3s/)
+        return true
+      },
+    )
   })
 
   it('supports OUT-parameter XMLSERVICE procedures such as iPLUG512K', async () => {
@@ -330,10 +359,10 @@ describe('RPG Program Calls (defineProgram / pgm)', () => {
   })
 
   it('passes native query timeout option and maps ODBC HYT00 timeout to OperationalError', async () => {
-    let seenOptions: unknown
+    const seenOptions: unknown[] = []
     const conn = createMockConn({
       query: async (_sql, _params, options) => {
-        seenOptions = options
+        seenOptions.push(options)
         throw Object.assign(new Error('ODBC error'), {
           odbcErrors: [
             {
@@ -358,6 +387,6 @@ describe('RPG Program Calls (defineProgram / pgm)', () => {
         return true
       },
     )
-    assert.deepEqual(seenOptions, { timeout: 3 })
+    assert.deepEqual(seenOptions[0], { timeout: 6 })
   })
 })

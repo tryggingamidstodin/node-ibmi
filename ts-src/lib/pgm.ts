@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { operationalOops, programmerOops } from 'oops-error'
 import { OdbcExecutor } from './baseConnection.js'
 import { handleError } from './handleError.js'
@@ -425,6 +426,7 @@ function withTimeout<T>(
   timeoutSeconds: number,
   programLabel: string,
   onTimeout?: () => Promise<void> | void,
+  reportedTimeoutSeconds: number = timeoutSeconds,
 ): Promise<T> {
   if (timeoutSeconds <= 0) {
     return promise
@@ -437,7 +439,7 @@ function withTimeout<T>(
       }
       settled = true
       const timeoutErr = operationalOops({
-        message: `Program ${programLabel} timed out after ${timeoutSeconds}s`,
+        message: `Program ${programLabel} timed out after ${reportedTimeoutSeconds}s`,
         context: { sql: `PGM ${programLabel}` },
       })
       Promise.resolve()
@@ -498,9 +500,20 @@ export function createProgramRunner<
       parsedSchema,
       paramRecord,
     )
+    const useServerTimeout = timeout > 0
+    const ipc = useServerTimeout ? `/tmp/node_ibmi_${randomUUID()}` : '*na'
+    const ctl = useServerTimeout
+      ? `*sbmjob *cdata *call(${Math.ceil(timeout)}/kill)`
+      : '*here *cdata'
     const callParams = isResultSetProc
-      ? ['*na', '*here *cdata', xmlIn]
-      : ['*na', '*here *cdata', xmlIn, '']
+      ? [ipc, ctl, xmlIn]
+      : [ipc, ctl, xmlIn, '']
+    const cleanupParams = isResultSetProc
+      ? [ipc, '*immed', '']
+      : [ipc, '*immed', '', '']
+    const jsTimeout = useServerTimeout
+      ? timeout + Math.min(5, Math.max(0, timeout))
+      : 0
 
     logger.debug(
       {
@@ -516,25 +529,47 @@ export function createProgramRunner<
     try {
       let activeConn: OdbcConnectionLike | undefined
       const queryOptions =
-        timeout > 0 ? { timeout: Math.ceil(timeout) } : undefined
+        jsTimeout > 0 ? { timeout: Math.ceil(jsTimeout) } : undefined
       const result = await withTimeout(
-        executor.withConnection((conn) => {
+        executor.withConnection(async (conn) => {
           activeConn = conn
-          if (isResultSetProc) {
-            return conn.query(
-              `CALL ${xmlserviceLibrary}.${xmlserviceProcedure}(?, ?, ?)`,
+          try {
+            if (isResultSetProc) {
+              return (await conn.query(
+                `CALL ${xmlserviceLibrary}.${xmlserviceProcedure}(?, ?, ?)`,
+                callParams,
+                queryOptions,
+              )) as OdbcResultLike
+            }
+            return await conn.callProcedure(
+              null,
+              xmlserviceLibrary,
+              xmlserviceProcedure,
               callParams,
-              queryOptions,
-            ) as Promise<OdbcResultLike>
+            )
+          } finally {
+            if (useServerTimeout) {
+              try {
+                if (isResultSetProc) {
+                  await conn.query(
+                    `CALL ${xmlserviceLibrary}.${xmlserviceProcedure}(?, ?, ?)`,
+                    cleanupParams,
+                  )
+                } else {
+                  await conn.callProcedure(
+                    null,
+                    xmlserviceLibrary,
+                    xmlserviceProcedure,
+                    cleanupParams,
+                  )
+                }
+              } catch {
+                // Best-effort IPC cleanup
+              }
+            }
           }
-          return conn.callProcedure(
-            null,
-            xmlserviceLibrary,
-            xmlserviceProcedure,
-            callParams,
-          )
         }),
-        timeout,
+        jsTimeout,
         programLabel,
         async () => {
           const jobName = activeConn?.getJobName?.()
@@ -569,9 +604,20 @@ export function createProgramRunner<
             activeConn?.cancel?.().catch(() => {})
           }
         },
+        timeout,
       )
 
       const xmlOut = assembleXmlOutput(result, isResultSetProc)
+      if (
+        useServerTimeout &&
+        !/<\/pgm>/i.test(xmlOut) &&
+        !/<error[\s>]/i.test(xmlOut)
+      ) {
+        throw operationalOops({
+          message: `Program ${programLabel} timed out after ${timeout}s`,
+          context: { sql: `PGM ${programLabel}` },
+        })
+      }
       const parsed = parseProgramXmlResponse(xmlOut, parsedSchema, programLabel)
 
       logger.info(
