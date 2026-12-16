@@ -146,7 +146,9 @@ describe('IFS over QSYS2 SQL services', () => {
 
   it('reads text and binary streams including Promise<string> paths and multi-chunk data', async () => {
     const largeBinary = Buffer.alloc(150_000, 0xab)
-    const conn = createMockConn(async (_sql, params) => {
+    const readSqls: string[] = []
+    const conn = createMockConn(async (sql, params) => {
+      readSqls.push(sql)
       if (params?.[0] === '/atm/test/hello_world.txt') {
         return makeResult([
           { LINE: Buffer.from('Halló heimur!\n', 'utf8') },
@@ -166,6 +168,7 @@ describe('IFS over QSYS2 SQL services', () => {
       )
     ).toString('utf8')
     assert.equal(textData, 'Halló heimur!\n')
+    assert.ok(readSqls.every((sql) => sql.includes("IGNORE_ERRORS => 'NO'")))
 
     const binData = await buffer(ifs.createReadStream('/atm/test/large.bin'))
     assert.equal(binData.equals(largeBinary), true)

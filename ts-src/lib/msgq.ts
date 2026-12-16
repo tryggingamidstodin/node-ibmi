@@ -104,15 +104,10 @@ function buildRemoveMessageXml(
   const paddedKey = keyHex.padStart(8, '0').slice(0, 8)
   return (
     `<?xml version="1.0"?><xmlservice>` +
-    `<pgm name="QMHRCVM" lib="QSYS" error="fast">` +
-    `<parm io="out"><data type="8b">0000000000000000</data></parm>` +
-    `<parm io="in"><data type="10i0">8</data></parm>` +
-    `<parm io="in"><data type="8A">RCVM0100</data></parm>` +
+    `<pgm name="QMHRMVM" lib="QSYS" error="fast">` +
     `<parm io="in"><data type="20A"><![CDATA[${qualMsgQ}]]></data></parm>` +
-    `<parm io="in"><data type="10A">*BYKEY</data></parm>` +
     `<parm io="in"><data type="4b">${paddedKey}</data></parm>` +
-    `<parm io="in"><data type="10i0">0</data></parm>` +
-    `<parm io="in"><data type="10A">*REMOVE</data></parm>` +
+    `<parm io="in"><data type="10A">*BYKEY</data></parm>` +
     `<parm io="both"><ds var="errCode">` +
     `<data var="bytesProvided" type="10i0">16</data>` +
     `<data var="bytesAvailable" type="10i0">0</data>` +
@@ -171,10 +166,10 @@ function checkRemoveResponse(
     const msg =
       findFirstByTag(errNode, 'xmlerrmsg')?.text.trim() ||
       errNode.text.trim() ||
-      'QMHRCVM failed'
+      'QMHRMVM failed'
     throw programmerOops({
       message: `Failed to remove message from ${queueLabel}: ${msg}`,
-      context: { sql: 'PGM QSYS/QMHRCVM' },
+      context: { sql: 'PGM QSYS/QMHRMVM' },
     })
   }
 
@@ -186,7 +181,7 @@ function checkRemoveResponse(
       findDataByVar(doc, 'exceptionId')?.text.trim() || 'UNKNOWN'
     throw programmerOops({
       message: `Failed to remove message from ${queueLabel}: ${exceptionId}`,
-      context: { sql: 'PGM QSYS/QMHRCVM', exceptionId },
+      context: { sql: 'PGM QSYS/QMHRMVM', exceptionId },
     })
   }
 }
@@ -231,7 +226,7 @@ export async function openMessageQ(
       const xmlIn = buildRemoveMessageXml(name, library, keyHex)
       logger.debug(
         { messageQueue: `${library}/${name}`, keyHex },
-        'Removing message via QSYS/QMHRCVM',
+        'Removing message via QSYS/QMHRMVM',
       )
       const removeRows = await runQuery('CALL QXMLSERV.IPLUGR512K(?, ?, ?)', [
         '*na',

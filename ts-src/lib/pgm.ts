@@ -537,9 +537,9 @@ export function createProgramRunner<
         timeout,
         programLabel,
         async () => {
-          activeConn?.cancel?.().catch(() => {})
           const jobName = activeConn?.getJobName?.()
           if (jobName && /^[\w#$@/]+$/.test(jobName)) {
+            let ended = false
             await Promise.race([
               executor
                 .withConnection(async (killConn) => {
@@ -549,6 +549,7 @@ export function createProgramRunner<
                   await killConn.query(
                     `CALL QSYS2.QCMDEXC('ENDJOB JOB(${jobName}) OPTION(*IMMED)')`,
                   )
+                  ended = true
                 })
                 .catch((err) => {
                   logger.warn(
@@ -561,6 +562,11 @@ export function createProgramRunner<
                 t.unref()
               }),
             ])
+            if (!ended) {
+              activeConn?.cancel?.().catch(() => {})
+            }
+          } else {
+            activeConn?.cancel?.().catch(() => {})
           }
         },
       )

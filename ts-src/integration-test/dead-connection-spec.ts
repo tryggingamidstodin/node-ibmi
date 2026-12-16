@@ -29,13 +29,39 @@ describe(
       await admin?.close()
     })
 
+    async function waitForJobsToEnd(jobs: Iterable<string>) {
+      const remaining = new Set(jobs)
+      const deadline = Date.now() + 5000
+      while (remaining.size > 0 && Date.now() < deadline) {
+        try {
+          const rows = await admin.query<{ JOB_NAME: string }>(
+            "select JOB_NAME from table(qsys2.active_job_info(job_name_filter => 'QZDASOINIT'))",
+          )
+          const active = new Set(rows.map((r) => r.JOB_NAME.trim()))
+          for (const job of remaining) {
+            if (!active.has(job)) {
+              remaining.delete(job)
+            }
+          }
+          if (remaining.size === 0) {
+            break
+          }
+        } catch {
+          await new Promise((resolve) => setTimeout(resolve, 1500))
+          return
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200))
+      }
+      // let the client see the socket close after the server job ends
+      await new Promise((resolve) => setTimeout(resolve, 200))
+    }
+
     async function endJob(job: string) {
       assert.ok(job.includes('QZDASOINIT'), `unexpected job ${job}`)
       await admin.update(
         `call qsys2.qcmdexc('ENDJOB JOB(${job}) OPTION(*IMMED)')`,
       )
-      // let the server finish ending the job and the client see the socket close
-      await new Promise((resolve) => setTimeout(resolve, 500))
+      await waitForJobsToEnd([job])
     }
 
     // Gives the pool an idle connection and kills it on the server.
@@ -111,7 +137,7 @@ describe(
             `call qsys2.qcmdexc('ENDJOB JOB(${job}) OPTION(*IMMED)')`,
           )
         }
-        await new Promise((resolve) => setTimeout(resolve, 500))
+        await waitForJobsToEnd(jobs)
         const job = await jobName(db)
         assert.ok(!jobs.has(job), 'should not reuse a dead connection')
       } finally {

@@ -130,7 +130,7 @@ export function createIfs(executor: OdbcExecutor, logger: Logger): Ifs {
                 'Reading IFS file via QSYS2.IFS_READ_BINARY',
               )
               const sql =
-                "SELECT LINE FROM TABLE(QSYS2.IFS_READ_BINARY(PATH_NAME => ?, END_OF_LINE => 'NONE'))"
+                "SELECT LINE FROM TABLE(QSYS2.IFS_READ_BINARY(PATH_NAME => ?, END_OF_LINE => 'NONE', IGNORE_ERRORS => 'NO'))"
               const rows = await runQuery<{ LINE?: unknown; line?: unknown }>(
                 sql,
                 [normalized],
