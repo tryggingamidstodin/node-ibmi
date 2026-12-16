@@ -1,6 +1,6 @@
 {
   "name": "node-ibmi",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "IBM i client for Node.js over ODBC (no Java required)",
   "keywords": [
     "typescript",
