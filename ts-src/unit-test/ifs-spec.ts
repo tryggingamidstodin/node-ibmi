@@ -146,17 +146,26 @@ describe('IFS over QSYS2 SQL services', () => {
 
   it('reads text and binary streams including Promise<string> paths and multi-chunk data', async () => {
     const largeBinary = Buffer.alloc(150_000, 0xab)
+    const helloWorld = Buffer.from('Halló heimur!\n', 'utf8')
     const conn = createMockConn(async (sql, params) => {
       if (sql.includes('IFS_OBJECT_STATISTICS')) {
         if (params?.[0] === '/atm/test/empty.txt') {
           return makeResult([{ OBJECT_TYPE: '*STMF', DATA_SIZE: 0 }]) as any
         }
+        if (params?.[0] === '/atm/test/hello_world.txt') {
+          return makeResult([
+            { OBJECT_TYPE: '*STMF', DATA_SIZE: helloWorld.length },
+          ]) as any
+        }
+        if (params?.[0] === '/atm/test/large.bin') {
+          return makeResult([
+            { OBJECT_TYPE: '*STMF', DATA_SIZE: largeBinary.length },
+          ]) as any
+        }
         return makeResult([]) as any
       }
       if (params?.[0] === '/atm/test/hello_world.txt') {
-        return makeResult([
-          { LINE: Buffer.from('Halló heimur!\n', 'utf8') },
-        ]) as any
+        return makeResult([{ LINE: helloWorld }]) as any
       }
       if (params?.[0] === '/atm/test/large.bin') {
         return makeResult([{ LINE: largeBinary }]) as any
@@ -201,6 +210,39 @@ describe('IFS over QSYS2 SQL services', () => {
     assert.equal(Buffer.concat(chunks).equals(payload), true)
     assert.equal(Math.max(...chunks.map((c) => c.length)), 65536)
     assert.equal(chunks.length, 4)
+  })
+
+  it('sizes initialBufferSize so it never equals the file length (1 MiB odbc bug)', async () => {
+    const sizes: Record<string, number> = {
+      '/atm/test/exact_64k.bin': 65536,
+      '/atm/test/exact_1mb.bin': 1024 * 1024,
+      '/atm/test/huge.bin': 20 * 1024 * 1024,
+    }
+    const seenInitialBufferSizes: Record<string, number | undefined> = {}
+    const conn = createMockConn(async (sql, params, options) => {
+      const path = String(params?.[0])
+      if (sql.includes('IFS_OBJECT_STATISTICS')) {
+        return makeResult([
+          { OBJECT_TYPE: '*STMF', DATA_SIZE: sizes[path] },
+        ]) as any
+      }
+      seenInitialBufferSizes[path] = options?.initialBufferSize
+      return makeResult([{ LINE: Buffer.from('ok') }]) as any
+    })
+
+    const ifs = createConnection(conn, logger).ifs()
+
+    for (const [path, size] of Object.entries(sizes)) {
+      await buffer(ifs.createReadStream(path))
+      assert.notEqual(seenInitialBufferSizes[path], size)
+    }
+
+    assert.equal(seenInitialBufferSizes['/atm/test/exact_64k.bin'], 65537)
+    assert.equal(
+      seenInitialBufferSizes['/atm/test/exact_1mb.bin'],
+      1024 * 1024 + 1,
+    )
+    assert.equal(seenInitialBufferSizes['/atm/test/huge.bin'], 1024 * 1024)
   })
 
   it('writes single chunks, multi-chunk binaries, empty files, append mode, and ccsid', async () => {

@@ -3,11 +3,23 @@ import { isOops, operationalOops } from 'oops-error'
 import { OdbcExecutor } from './baseConnection.js'
 import { handleError, SqlErrorInfo } from './handleError.js'
 import { Logger } from './logger.js'
-import { OdbcResultLike } from './odbcAdapter.js'
+import { OdbcConnectionLike, OdbcResultLike } from './odbcAdapter.js'
 import { Ifs, IfsFileMetadata, IfsWriteStreamOptions } from './types.js'
 
 const READ_CHUNK_SIZE = 65536
 const WRITE_CHUNK_SIZE = 512 * 1024
+const DEFAULT_INITIAL_BUFFER_SIZE = 1024 * 1024
+const MAX_SINGLE_READ_BUFFER_SIZE = 16 * 1024 * 1024
+
+// Work around an odbc@2.4.9 SQLGetData bug where binary columns whose exact
+// byte length equals initialBufferSize trigger a second SQLGetData call with
+// BufferLength = 0.
+function computeInitialBufferSize(fileLength: number): number {
+  if (fileLength <= MAX_SINGLE_READ_BUFFER_SIZE) {
+    return Math.max(fileLength + 1, READ_CHUNK_SIZE)
+  }
+  return DEFAULT_INITIAL_BUFFER_SIZE
+}
 
 function normalizePath(filePath: string): string {
   if (filePath.length > 1 && filePath.endsWith('/')) {
@@ -64,17 +76,57 @@ function toBuffer(value: unknown): Buffer {
 }
 
 export function createIfs(executor: OdbcExecutor, logger: Logger): Ifs {
-  async function runQuery<T = Record<string, unknown>>(
+  async function runQueryOnConnection<T = Record<string, unknown>>(
+    conn: OdbcConnectionLike,
     sql: string,
     params: (string | number | Buffer | null)[],
+    options?: { initialBufferSize?: number },
   ): Promise<T[]> {
     try {
-      const result = await executor.withConnection(
-        (conn) => conn.query<T>(sql, params) as Promise<OdbcResultLike<T>>,
-      )
+      const result = await ((
+        options
+          ? conn.query<T>(sql, params, options)
+          : conn.query<T>(sql, params)
+      ) as Promise<OdbcResultLike<T>>)
       return Array.from(result)
     } catch (err) {
       return handleError({ sql, params })(err)
+    }
+  }
+
+  async function runQuery<T = Record<string, unknown>>(
+    sql: string,
+    params: (string | number | Buffer | null)[],
+    options?: { initialBufferSize?: number },
+  ): Promise<T[]> {
+    return executor.withConnection((conn) =>
+      runQueryOnConnection<T>(conn, sql, params, options),
+    )
+  }
+
+  async function getFileMetadataOnConnection(
+    conn: OdbcConnectionLike,
+    normalized: string,
+  ): Promise<IfsFileMetadata> {
+    const sql =
+      "SELECT OBJECT_TYPE, DATA_SIZE FROM TABLE(QSYS2.IFS_OBJECT_STATISTICS(START_PATH_NAME => ?, SUBTREE_DIRECTORIES => 'NO')) WHERE PATH_NAME = ?"
+    try {
+      const rows = await runQueryOnConnection<{
+        OBJECT_TYPE?: string
+        DATA_SIZE?: number | string | bigint
+      }>(conn, sql, [normalized, normalized])
+      if (rows.length === 0) {
+        return { exists: false, length: 0 }
+      }
+      return {
+        exists: true,
+        length: Number(rows[0].DATA_SIZE ?? 0),
+      }
+    } catch (err) {
+      if (isNotFoundError(err)) {
+        return { exists: false, length: 0 }
+      }
+      throw err
     }
   }
 
@@ -131,22 +183,25 @@ export function createIfs(executor: OdbcExecutor, logger: Logger): Ifs {
               )
               const sql =
                 "SELECT LINE FROM TABLE(QSYS2.IFS_READ_BINARY(PATH_NAME => ?, END_OF_LINE => 'NONE'))"
-              const rows = await runQuery<{ LINE?: unknown; line?: unknown }>(
-                sql,
-                [normalized],
-              )
-              if (rows.length === 0) {
-                const meta = await ifs.fileMetadata(normalized)
+              return executor.withConnection(async (conn) => {
+                const meta = await getFileMetadataOnConnection(conn, normalized)
                 if (!meta.exists) {
                   throw operationalOops({
                     message: `IFS file not found: ${normalized}`,
                     context: { sql, params: [normalized] },
                   })
                 }
-                return Buffer.alloc(0)
-              }
-              const parts = rows.map((row) => toBuffer(row.LINE ?? row.line))
-              return parts.length === 1 ? parts[0] : Buffer.concat(parts)
+                const initialBufferSize = computeInitialBufferSize(meta.length)
+                const rows = await runQueryOnConnection<{
+                  LINE?: unknown
+                  line?: unknown
+                }>(conn, sql, [normalized], { initialBufferSize })
+                if (rows.length === 0) {
+                  return Buffer.alloc(0)
+                }
+                const parts = rows.map((row) => toBuffer(row.LINE ?? row.line))
+                return parts.length === 1 ? parts[0] : Buffer.concat(parts)
+              })
             })
           }
 
@@ -230,26 +285,9 @@ export function createIfs(executor: OdbcExecutor, logger: Logger): Ifs {
 
     async fileMetadata(fileName: string): Promise<IfsFileMetadata> {
       const normalized = normalizePath(fileName)
-      const sql =
-        "SELECT OBJECT_TYPE, DATA_SIZE FROM TABLE(QSYS2.IFS_OBJECT_STATISTICS(START_PATH_NAME => ?, SUBTREE_DIRECTORIES => 'NO')) WHERE PATH_NAME = ?"
-      try {
-        const rows = await runQuery<{
-          OBJECT_TYPE?: string
-          DATA_SIZE?: number | string | bigint
-        }>(sql, [normalized, normalized])
-        if (rows.length === 0) {
-          return { exists: false, length: 0 }
-        }
-        return {
-          exists: true,
-          length: Number(rows[0].DATA_SIZE ?? 0),
-        }
-      } catch (err) {
-        if (isNotFoundError(err)) {
-          return { exists: false, length: 0 }
-        }
-        throw err
-      }
+      return executor.withConnection((conn) =>
+        getFileMetadataOnConnection(conn, normalized),
+      )
     },
 
     async listFiles(folderName: string): Promise<string[]> {

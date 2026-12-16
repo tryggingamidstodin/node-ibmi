@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { Readable } from 'node:stream'
 import { buffer } from 'node:stream/consumers'
 import { pipeline } from 'node:stream/promises'
 import { after, before, describe, it } from 'node:test'
@@ -126,5 +127,26 @@ describe('IFS integration', { skip: !hasCredentials }, () => {
     await once(ws, 'finish')
     const metadata = await db.ifs().fileMetadata(path)
     assert.deepStrictEqual(metadata, { exists: true, length: 0 })
+  })
+
+  it('should read a file of exactly 1 MiB', { timeout: 50000 }, async () => {
+    const path = '/atm/test2/exact_1mb.bin'
+    const size = 1024 * 1024
+    const expected = Buffer.alloc(size)
+    for (let i = 0; i < size; i += 4) {
+      expected.writeUInt32BE((i / 4) >>> 0, i)
+    }
+
+    try {
+      await pipeline(
+        Readable.from([expected], { objectMode: false }),
+        db.ifs().createWriteStream(path, { append: false }),
+      )
+      const actual = await buffer(db.ifs().createReadStream(path))
+      assert.strictEqual(actual.length, size)
+      assert.ok(actual.equals(expected))
+    } finally {
+      await db.ifs().deleteFile(path)
+    }
   })
 })
