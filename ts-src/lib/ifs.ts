@@ -1,5 +1,5 @@
 import { Readable, Writable } from 'node:stream'
-import { isOops } from 'oops-error'
+import { isOops, operationalOops } from 'oops-error'
 import { OdbcExecutor } from './baseConnection.js'
 import { handleError, SqlErrorInfo } from './handleError.js'
 import { Logger } from './logger.js'
@@ -130,11 +130,21 @@ export function createIfs(executor: OdbcExecutor, logger: Logger): Ifs {
                 'Reading IFS file via QSYS2.IFS_READ_BINARY',
               )
               const sql =
-                "SELECT LINE FROM TABLE(QSYS2.IFS_READ_BINARY(PATH_NAME => ?, END_OF_LINE => 'NONE', IGNORE_ERRORS => 'NO'))"
+                "SELECT LINE FROM TABLE(QSYS2.IFS_READ_BINARY(PATH_NAME => ?, END_OF_LINE => 'NONE'))"
               const rows = await runQuery<{ LINE?: unknown; line?: unknown }>(
                 sql,
                 [normalized],
               )
+              if (rows.length === 0) {
+                const meta = await ifs.fileMetadata(normalized)
+                if (!meta.exists) {
+                  throw operationalOops({
+                    message: `IFS file not found: ${normalized}`,
+                    context: { sql, params: [normalized] },
+                  })
+                }
+                return Buffer.alloc(0)
+              }
               const parts = rows.map((row) => toBuffer(row.LINE ?? row.line))
               return parts.length === 1 ? parts[0] : Buffer.concat(parts)
             })

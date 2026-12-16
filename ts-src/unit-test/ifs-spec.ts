@@ -146,9 +146,13 @@ describe('IFS over QSYS2 SQL services', () => {
 
   it('reads text and binary streams including Promise<string> paths and multi-chunk data', async () => {
     const largeBinary = Buffer.alloc(150_000, 0xab)
-    const readSqls: string[] = []
     const conn = createMockConn(async (sql, params) => {
-      readSqls.push(sql)
+      if (sql.includes('IFS_OBJECT_STATISTICS')) {
+        if (params?.[0] === '/atm/test/empty.txt') {
+          return makeResult([{ OBJECT_TYPE: '*STMF', DATA_SIZE: 0 }]) as any
+        }
+        return makeResult([]) as any
+      }
       if (params?.[0] === '/atm/test/hello_world.txt') {
         return makeResult([
           { LINE: Buffer.from('Halló heimur!\n', 'utf8') },
@@ -168,13 +172,18 @@ describe('IFS over QSYS2 SQL services', () => {
       )
     ).toString('utf8')
     assert.equal(textData, 'Halló heimur!\n')
-    assert.ok(readSqls.every((sql) => sql.includes("IGNORE_ERRORS => 'NO'")))
 
     const binData = await buffer(ifs.createReadStream('/atm/test/large.bin'))
     assert.equal(binData.equals(largeBinary), true)
 
     const emptyData = await buffer(ifs.createReadStream('/atm/test/empty.txt'))
     assert.equal(emptyData.length, 0)
+
+    const missingRs = ifs.createReadStream('/atm/test/missing.txt')
+    missingRs.resume()
+    const [missingErr] = await once(missingRs, 'error')
+    assert.ok(isOops(missingErr))
+    assert.match(missingErr.message, /not found/i)
   })
 
   it('yields chunks of at most 65536 bytes when iterated with for-await', async () => {
