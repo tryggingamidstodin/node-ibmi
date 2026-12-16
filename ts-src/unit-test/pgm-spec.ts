@@ -328,4 +328,36 @@ describe('RPG Program Calls (defineProgram / pgm)', () => {
       "CALL QSYS2.QCMDEXC('ENDJOB JOB(123456/QUSER/QZDASOINIT) OPTION(*IMMED)')",
     ])
   })
+
+  it('passes native query timeout option and maps ODBC HYT00 timeout to OperationalError', async () => {
+    let seenOptions: unknown
+    const conn = createMockConn({
+      query: async (_sql, _params, options) => {
+        seenOptions = options
+        throw Object.assign(new Error('ODBC error'), {
+          odbcErrors: [
+            {
+              state: 'HYT00',
+              code: 0,
+              message: '[IBM][System i Access ODBC Driver]Timeout expired.',
+            },
+          ],
+        })
+      },
+    })
+
+    const db = createConnection(conn, logger)
+    const hang = db.pgm('DTQHANG', [{ name: 'strengur', size: 7 }], 'WTMEXC')
+
+    await assert.rejects(
+      () => hang({ strengur: 'abcd123' }, 3),
+      (err: unknown) => {
+        assert.ok(isOops(err))
+        assert.equal(err.category, 'OperationalError')
+        assert.match(err.message, /Program WTMEXC\/DTQHANG timed out after 3s/)
+        return true
+      },
+    )
+    assert.deepEqual(seenOptions, { timeout: 3 })
+  })
 })

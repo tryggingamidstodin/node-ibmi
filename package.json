@@ -33,6 +33,7 @@
     "format-verify": "prettier --check ./ts-src/**/*.ts",
     "integration-test": "node --enable-source-maps --test --test-timeout=20000 --test-concurrency=1 \"dist/integration-test/**/*-spec.js\"",
     "lint": "eslint ts-src/**/*.ts",
+    "prepublishOnly": "npm run ci",
     "test": "node --enable-source-maps --test --test-timeout=5000 \"dist/unit-test/**/*-spec.js\"",
     "test-dev": "node --test --watch \"dist/unit-test/**/*-spec.js\"",
     "typecheck": "tsc --noEmit"

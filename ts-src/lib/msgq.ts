@@ -1,7 +1,9 @@
+import { programmerOops } from 'oops-error'
 import { OdbcExecutor } from './baseConnection.js'
 import { handleError } from './handleError.js'
 import { Logger } from './logger.js'
 import { OdbcResultLike } from './odbcAdapter.js'
+import { parseXml, XmlNode } from './pgm.js'
 import { MessageQ, MessageQOptions, MessageQReadOptions } from './types.js'
 
 export interface MessageQLocation {
@@ -92,6 +94,103 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+function buildRemoveMessageXml(
+  name: string,
+  library: string,
+  keyHex: string,
+): string {
+  const qualMsgQ =
+    name.slice(0, 10).padEnd(10, ' ') + library.slice(0, 10).padEnd(10, ' ')
+  const paddedKey = keyHex.padStart(8, '0').slice(0, 8)
+  return (
+    `<?xml version="1.0"?><xmlservice>` +
+    `<pgm name="QMHRCVM" lib="QSYS" error="fast">` +
+    `<parm io="out"><data type="8b">0000000000000000</data></parm>` +
+    `<parm io="in"><data type="10i0">8</data></parm>` +
+    `<parm io="in"><data type="8A">RCVM0100</data></parm>` +
+    `<parm io="in"><data type="20A"><![CDATA[${qualMsgQ}]]></data></parm>` +
+    `<parm io="in"><data type="10A">*BYKEY</data></parm>` +
+    `<parm io="in"><data type="4b">${paddedKey}</data></parm>` +
+    `<parm io="in"><data type="10i0">0</data></parm>` +
+    `<parm io="in"><data type="10A">*REMOVE</data></parm>` +
+    `<parm io="both"><ds var="errCode">` +
+    `<data var="bytesProvided" type="10i0">16</data>` +
+    `<data var="bytesAvailable" type="10i0">0</data>` +
+    `<data var="exceptionId" type="7A"></data>` +
+    `<data var="reserved" type="1A"></data>` +
+    `</ds></parm>` +
+    `</pgm></xmlservice>`
+  )
+}
+
+function findFirstByTag(node: XmlNode, tag: string): XmlNode | undefined {
+  for (const child of node.children) {
+    if (child.tag === tag) {
+      return child
+    }
+    const found = findFirstByTag(child, tag)
+    if (found) {
+      return found
+    }
+  }
+  return undefined
+}
+
+function findDataByVar(node: XmlNode, varName: string): XmlNode | undefined {
+  for (const child of node.children) {
+    if (child.tag === 'data' && child.attrs.var === varName) {
+      return child
+    }
+    const found = findDataByVar(child, varName)
+    if (found) {
+      return found
+    }
+  }
+  return undefined
+}
+
+function checkRemoveResponse(
+  rows: Record<string, unknown>[],
+  queueLabel: string,
+): void {
+  const chunks: string[] = []
+  for (const row of rows) {
+    const firstValue = Object.values(row)[0]
+    if (typeof firstValue === 'string') {
+      chunks.push(firstValue)
+    }
+  }
+  const xmlOut = chunks.join('')
+  if (!xmlOut) {
+    return
+  }
+
+  const doc = parseXml(xmlOut)
+  const errNode = findFirstByTag(doc, 'error')
+  if (errNode) {
+    const msg =
+      findFirstByTag(errNode, 'xmlerrmsg')?.text.trim() ||
+      errNode.text.trim() ||
+      'QMHRCVM failed'
+    throw programmerOops({
+      message: `Failed to remove message from ${queueLabel}: ${msg}`,
+      context: { sql: 'PGM QSYS/QMHRCVM' },
+    })
+  }
+
+  const bytesAvail = Number(
+    findDataByVar(doc, 'bytesAvailable')?.text.trim() ?? '0',
+  )
+  if (bytesAvail > 0) {
+    const exceptionId =
+      findDataByVar(doc, 'exceptionId')?.text.trim() || 'UNKNOWN'
+    throw programmerOops({
+      message: `Failed to remove message from ${queueLabel}: ${exceptionId}`,
+      context: { sql: 'PGM QSYS/QMHRCVM', exceptionId },
+    })
+  }
+}
+
 export async function openMessageQ(
   executor: OdbcExecutor,
   logger: Logger,
@@ -129,12 +228,17 @@ export async function openMessageQ(
     const row = rows[0]
     const keyHex = extractMessageKeyHex(row)
     if (keyHex) {
-      const removeCmd = `RMVMSG MSGQ(${library}/${name}) MSGKEY(X'${keyHex}') CLEAR(*BYKEY)`
+      const xmlIn = buildRemoveMessageXml(name, library, keyHex)
       logger.debug(
         { messageQueue: `${library}/${name}`, keyHex },
-        'Removing message via RMVMSG',
+        'Removing message via QSYS/QMHRCVM',
       )
-      await runQuery('CALL QSYS2.QCMDEXC(?)', [removeCmd])
+      const removeRows = await runQuery('CALL QXMLSERV.IPLUGR512K(?, ?, ?)', [
+        '*na',
+        '*here *cdata',
+        xmlIn,
+      ])
+      checkRemoveResponse(removeRows, `${library}/${name}`)
     }
 
     return extractMessageText(row)

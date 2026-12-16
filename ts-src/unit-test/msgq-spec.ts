@@ -101,15 +101,23 @@ describe('openMessageQ over QSYS2 SQL services', () => {
           })
           return makeResult([]) as any
         }
-        if (cmd.startsWith('RMVMSG')) {
-          const match = /MSGKEY\(X'([0-9A-F]+)'\)/.exec(cmd)
-          assert.ok(match, `unexpected RMVMSG command: ${cmd}`)
-          const idx = queue.findIndex((item) => item.keyHex === match[1])
-          if (idx !== -1) {
-            queue.splice(idx, 1)
-          }
-          return makeResult([]) as any
+      }
+      if (sql.includes('QXMLSERV.IPLUGR512K')) {
+        const xml = String(params?.[2])
+        assert.ok(xml.includes('<pgm name="QMHRCVM" lib="QSYS"'))
+        assert.ok(xml.includes('<![CDATA[MYMSGQ    MYLIB     ]]>'))
+        const match = /<data type="4b">([0-9A-F]{8})<\/data>/.exec(xml)
+        assert.ok(match, `unexpected QMHRCVM XML: ${xml}`)
+        const idx = queue.findIndex((item) => item.keyHex === match[1])
+        if (idx !== -1) {
+          queue.splice(idx, 1)
         }
+        return makeResult([
+          {
+            OUT151:
+              '<xmlservice><pgm name="QMHRCVM"><parm io="both"><ds var="errCode"><data var="bytesProvided" type="10i0">16</data><data var="bytesAvailable" type="10i0">0</data><data var="exceptionId" type="7A"></data></ds></parm></pgm></xmlservice>',
+          },
+        ]) as any
       }
       if (sql.includes('MESSAGE_QUEUE_INFO')) {
         if (queue.length === 0) {
@@ -146,9 +154,9 @@ describe('openMessageQ over QSYS2 SQL services', () => {
       calls[2].params?.[0],
       "SNDMSG MSG('It''s the ''second'' message') TOMSGQ(MYLIB/MYMSGQ) MSGTYPE(*INFO)",
     )
-    assert.equal(
-      calls[4].params?.[0],
-      "RMVMSG MSGQ(MYLIB/MYMSGQ) MSGKEY(X'00000001') CLEAR(*BYKEY)",
+    assert.equal(calls[4].sql, 'CALL QXMLSERV.IPLUGR512K(?, ?, ?)')
+    assert.ok(
+      String(calls[4].params?.[2]).includes('<data type="4b">00000001</data>'),
     )
   })
 

@@ -89,12 +89,12 @@ describe('DataQ over QSYS2 SQL services', () => {
         queue.push(String(params?.[0]))
         return makeResult([]) as any
       }
-      if (sql.includes("REMOVE_MESSAGE => 'NO'")) {
+      if (sql.includes("REMOVE => 'NO'")) {
         return makeResult(
           queue.length > 0 ? [{ MESSAGE_DATA: queue[0] }] : [],
         ) as any
       }
-      if (sql.includes("REMOVE_MESSAGE => 'YES'")) {
+      if (sql.includes("REMOVE => 'YES'")) {
         const next = queue.shift()
         return makeResult(
           next !== undefined ? [{ MESSAGE_DATA: next }] : [],

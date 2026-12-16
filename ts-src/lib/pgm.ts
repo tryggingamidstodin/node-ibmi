@@ -402,6 +402,24 @@ function assembleXmlOutput(
   return chunks.join('')
 }
 
+function isTimeoutOdbcError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false
+  }
+  if (
+    'odbcErrors' in err &&
+    Array.isArray((err as { odbcErrors?: unknown }).odbcErrors)
+  ) {
+    for (const detail of (err as { odbcErrors: Array<{ state?: unknown }> })
+      .odbcErrors) {
+      if (detail?.state === 'HYT00' || detail?.state === 'HY008') {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 function withTimeout<T>(
   promise: Promise<T>,
   timeoutSeconds: number,
@@ -497,6 +515,8 @@ export function createProgramRunner<
 
     try {
       let activeConn: OdbcConnectionLike | undefined
+      const queryOptions =
+        timeout > 0 ? { timeout: Math.ceil(timeout) } : undefined
       const result = await withTimeout(
         executor.withConnection((conn) => {
           activeConn = conn
@@ -504,6 +524,7 @@ export function createProgramRunner<
             return conn.query(
               `CALL ${xmlserviceLibrary}.${xmlserviceProcedure}(?, ?, ?)`,
               callParams,
+              queryOptions,
             ) as Promise<OdbcResultLike>
           }
           return conn.callProcedure(
@@ -518,7 +539,7 @@ export function createProgramRunner<
         async () => {
           activeConn?.cancel?.().catch(() => {})
           const jobName = activeConn?.getJobName?.()
-          if (jobName && /^[\w/]+$/.test(jobName)) {
+          if (jobName && /^[\w#$@/]+$/.test(jobName)) {
             await Promise.race([
               executor
                 .withConnection(async (killConn) => {
@@ -529,7 +550,12 @@ export function createProgramRunner<
                     `CALL QSYS2.QCMDEXC('ENDJOB JOB(${jobName}) OPTION(*IMMED)')`,
                   )
                 })
-                .catch(() => {}),
+                .catch((err) => {
+                  logger.warn(
+                    { err, jobName, programName: options.programName },
+                    'Failed to end timed-out RPG server job',
+                  )
+                }),
               new Promise<void>((resolve) => {
                 const t = setTimeout(resolve, 5000)
                 t.unref()
@@ -554,6 +580,12 @@ export function createProgramRunner<
 
       return parsed as TResult
     } catch (err) {
+      if (timeout > 0 && isTimeoutOdbcError(err)) {
+        throw operationalOops({
+          message: `Program ${programLabel} timed out after ${timeout}s`,
+          context: { sql: `PGM ${programLabel}` },
+        })
+      }
       return handleError({ sql: `PGM ${programLabel}` })(err)
     }
   }

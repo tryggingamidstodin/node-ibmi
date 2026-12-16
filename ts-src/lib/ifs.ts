@@ -101,24 +101,24 @@ export function createIfs(executor: OdbcExecutor, logger: Logger): Ifs {
       let offset = 0
 
       return new Readable({
+        highWaterMark: READ_CHUNK_SIZE,
         read() {
-          const pushChunks = () => {
-            if (!buffer) {
+          const pushNext = () => {
+            if (this.destroyed || !buffer) {
               return
             }
-            while (offset < buffer.length) {
-              const end = Math.min(offset + READ_CHUNK_SIZE, buffer.length)
-              const slice = buffer.subarray(offset, end)
-              offset = end
-              if (!this.push(slice)) {
-                return
-              }
+            if (offset >= buffer.length) {
+              this.push(null)
+              return
             }
-            this.push(null)
+            const end = Math.min(offset + READ_CHUNK_SIZE, buffer.length)
+            const slice = buffer.subarray(offset, end)
+            offset = end
+            this.push(slice)
           }
 
           if (buffer !== null) {
-            pushChunks()
+            queueMicrotask(pushNext)
             return
           }
 
@@ -143,7 +143,7 @@ export function createIfs(executor: OdbcExecutor, logger: Logger): Ifs {
           dataPromise.then(
             (buf) => {
               buffer = buf
-              pushChunks()
+              pushNext()
             },
             (err) => {
               this.destroy(err instanceof Error ? err : new Error(String(err)))

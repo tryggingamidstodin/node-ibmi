@@ -31,6 +31,7 @@ export class Db2ReadStream extends Readable {
   private readPending = false
   private closedEarly = false
   private ending = false
+  private pumpPromise: Promise<void> | null = null
   private closePromise: Promise<void> | null = null
 
   constructor(options: Db2ReadStreamOptions) {
@@ -55,6 +56,13 @@ export class Db2ReadStream extends Readable {
       return this.closePromise
     }
     this.closePromise = (async () => {
+      // Wait for any in-flight cursor.fetch() to settle before closing the
+      // cursor: node-odbc frees StatementData in CursorCloseAsyncWorker, which
+      // races with FetchAsyncWorker (use-after-free SIGSEGV) if called while
+      // a fetch is still running on a libuv worker thread.
+      if (this.pumpPromise) {
+        await this.pumpPromise.catch(() => {})
+      }
       let cursor = this.cursor
       if (!cursor) {
         try {
@@ -122,11 +130,16 @@ export class Db2ReadStream extends Readable {
     }
     this.reading = true
     this.readPending = false
-    this.pump()
+    const currentPump = this.pump()
+    this.pumpPromise = currentPump
+    currentPump
       .catch((err) => {
         this.destroy(err instanceof Error ? err : new Error(String(err)))
       })
       .finally(() => {
+        if (this.pumpPromise === currentPump) {
+          this.pumpPromise = null
+        }
         this.reading = false
         if (this.closedEarly && !this.ending && !this.destroyed) {
           this.finish()

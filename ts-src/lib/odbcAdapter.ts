@@ -39,6 +39,7 @@ export interface OdbcConnectionLike {
       cursor?: boolean
       fetchSize?: number
       initialBufferSize?: number
+      timeout?: number
     },
   ) => Promise<OdbcResultLike<T> | OdbcCursorLike<T>>
   createStatement?: () => Promise<OdbcStatementLike>

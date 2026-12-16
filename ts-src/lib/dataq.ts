@@ -99,7 +99,7 @@ export function createDataQ(
   ): Promise<string | null> {
     const sql =
       `SELECT MESSAGE_DATA FROM TABLE(QSYS2.RECEIVE_DATA_QUEUE(` +
-      `DATA_QUEUE => ?, DATA_QUEUE_LIBRARY => ?, REMOVE_MESSAGE => '${remove}', WAIT_TIME => ?))`
+      `DATA_QUEUE => ?, DATA_QUEUE_LIBRARY => ?, REMOVE => '${remove}', WAIT_TIME => ?))`
     logger.debug(
       { dataQueue: `${library}/${name}`, remove, wait },
       'Receiving entry via QSYS2.RECEIVE_DATA_QUEUE',
@@ -164,7 +164,7 @@ export function createKeyedDataQ(
       typeof params === 'string' ? undefined : params.writeKeyLength
 
     const sql =
-      "SELECT MESSAGE_DATA FROM TABLE(QSYS2.RECEIVE_DATA_QUEUE(DATA_QUEUE => ?, DATA_QUEUE_LIBRARY => ?, REMOVE_MESSAGE => 'YES', WAIT_TIME => ?, KEY_DATA => ?, KEY_ORDER => 'EQ'))"
+      "SELECT MESSAGE_DATA FROM TABLE(QSYS2.RECEIVE_DATA_QUEUE(DATA_QUEUE => ?, DATA_QUEUE_LIBRARY => ?, REMOVE => 'YES', WAIT_TIME => ?, KEY_DATA => ?, KEY_ORDER => 'EQ'))"
     const queryParams = [name, library, wait, key]
 
     logger.debug(

@@ -451,6 +451,47 @@ describe('Db2ReadStream cleanup', () => {
     assert.equal(closeCalls, 1)
   })
 
+  it('waits for an in-flight fetch to settle before closing the cursor on destroy', async () => {
+    const events: string[] = []
+    let finishFetch!: () => void
+    let fetchCount = 0
+    const cursor: OdbcCursorLike = {
+      noData: false,
+      fetch: () => {
+        fetchCount++
+        if (fetchCount === 1) {
+          return Promise.resolve(makeChunk([{ ID: 1 }]))
+        }
+        events.push('fetch2:start')
+        return new Promise((resolve) => {
+          finishFetch = () => {
+            events.push('fetch2:end')
+            resolve(makeChunk([{ ID: 2 }]))
+          }
+        })
+      },
+      close: async () => {
+        events.push('cursor:close')
+      },
+    }
+    const { logger } = recordingLogger()
+    const s = new Db2ReadStream({
+      cursorPromise: Promise.resolve(cursor),
+      trim: true,
+      logger,
+    })
+    const done = once(s, 'close')
+    await once(s, 'data')
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(events, ['fetch2:start'])
+    s.destroy()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(events, ['fetch2:start'])
+    finishFetch()
+    await done
+    assert.deepEqual(events, ['fetch2:start', 'fetch2:end', 'cursor:close'])
+  })
+
   it('waits for cursor cleanup before ending and closing', async () => {
     let finishClose!: () => void
     let closeCalls = 0

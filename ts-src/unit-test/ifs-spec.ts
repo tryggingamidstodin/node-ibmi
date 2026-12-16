@@ -174,6 +174,23 @@ describe('IFS over QSYS2 SQL services', () => {
     assert.equal(emptyData.length, 0)
   })
 
+  it('yields chunks of at most 65536 bytes when iterated with for-await', async () => {
+    const payload = Buffer.alloc(256 * 1024, 0x42)
+    const conn = createMockConn(
+      async () => makeResult([{ LINE: payload }]) as any,
+    )
+    const ifs = createConnection(conn, logger).ifs()
+
+    const chunks: Buffer[] = []
+    for await (const chunk of ifs.createReadStream('/atm/test/big.bin')) {
+      chunks.push(chunk as Buffer)
+    }
+
+    assert.equal(Buffer.concat(chunks).equals(payload), true)
+    assert.equal(Math.max(...chunks.map((c) => c.length)), 65536)
+    assert.equal(chunks.length, 4)
+  })
+
   it('writes single chunks, multi-chunk binaries, empty files, append mode, and ccsid', async () => {
     const writes: Array<{
       path: string
