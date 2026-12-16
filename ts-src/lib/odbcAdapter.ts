@@ -3,6 +3,7 @@ import { OdbcParam } from './params.js'
 export interface OdbcColumnMeta {
   name: string
   dataType: number
+  dataTypeName?: string
   columnSize: number
   decimalDigits: number
   nullable: boolean
@@ -20,6 +21,7 @@ export interface OdbcCursorLike<T = Record<string, unknown>> {
   fetch: () => Promise<OdbcResultLike<T>>
   close: () => Promise<void>
   noData?: boolean
+  columns?: OdbcColumnMeta[]
 }
 
 export interface OdbcStatementLike {

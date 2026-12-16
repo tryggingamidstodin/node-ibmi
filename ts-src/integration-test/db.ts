@@ -12,9 +12,7 @@ export const hasCredentials = Boolean(
   process.env.AS400_PASSWORD,
 )
 
-export function createTestPool(
-  overrides: PoolConfig = {},
-): Promise<Connection> {
+export function createTestPool(overrides: PoolConfig = {}): Connection {
   return pool({
     host: process.env.AS400_HOST,
     user: process.env.AS400_USERNAME,

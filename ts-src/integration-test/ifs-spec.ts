@@ -9,8 +9,8 @@ import { createTestPool, hasCredentials } from './db.js'
 describe('IFS integration', { skip: !hasCredentials }, () => {
   let db: Connection
 
-  before(async () => {
-    db = await createTestPool()
+  before(() => {
+    db = createTestPool()
   })
 
   after(async () => {

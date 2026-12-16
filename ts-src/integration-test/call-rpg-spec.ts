@@ -7,8 +7,8 @@ import { createTestPool, hasCredentials } from './db.js'
 describe('PGM integration', { skip: !hasCredentials }, () => {
   let db: Connection
 
-  before(async () => {
-    db = await createTestPool()
+  before(() => {
+    db = createTestPool()
   })
 
   after(async () => {

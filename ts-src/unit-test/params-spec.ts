@@ -34,6 +34,27 @@ describe('params utilities', () => {
     )
   })
 
+  it('formats Date parameters in UTC as ODBC timestamp strings', () => {
+    assert.equal(
+      normalizeParam(new Date('2026-01-15T10:20:30.123Z')),
+      '2026-01-15 10:20:30.123',
+    )
+    assert.equal(
+      normalizeParam(new Date(Date.UTC(2014, 0, 15))),
+      '2014-01-15 00:00:00.000',
+    )
+    assert.equal(
+      normalizeParam(new Date(Date.UTC(2014, 0, 16, 15, 32, 5))),
+      '2014-01-16 15:32:05.000',
+    )
+    assert.equal(
+      normalizeParam(new Date('2014-01-15T00:00:00+02:00')),
+      '2014-01-14 22:00:00.000',
+    )
+    assert.equal(normalizeParam(new Date(0)), '1970-01-01 00:00:00.000')
+    assert.throws(() => normalizeParam(new Date('invalid')), RangeError)
+  })
+
   it('normalizes parameter arrays', () => {
     assert.deepEqual(normalizeParams(), [])
     assert.deepEqual(normalizeParams(['a', undefined, true]), ['a', null, 1])
@@ -47,6 +68,32 @@ describe('params utilities', () => {
       CODE: 'AB',
       EMPTY: null,
     })
-    assert.deepEqual(trimRowStrings(row, false), row)
+    assert.equal(trimRowStrings(row, false), row)
+  })
+
+  it('converts ArrayBuffer binary columns to Buffer regardless of trim setting', () => {
+    const bytes = Uint8Array.from([0x01, 0x02, 0x03, 0xff])
+    const existingBuf = Buffer.from('keep')
+    const row = {
+      NAME: 'padded   ',
+      BLOB_COL: bytes.buffer,
+      BUF_COL: existingBuf,
+      BIG_COL: 9007199254740993n,
+      NULL_COL: null,
+    }
+
+    const trimmed = trimRowStrings(row, true)
+    assert.equal(trimmed.NAME, 'padded')
+    assert.ok(Buffer.isBuffer(trimmed.BLOB_COL))
+    assert.deepEqual(trimmed.BLOB_COL, Buffer.from([0x01, 0x02, 0x03, 0xff]))
+    assert.equal(trimmed.BUF_COL, existingBuf)
+    assert.equal(trimmed.BIG_COL, 9007199254740993n)
+    assert.equal(trimmed.NULL_COL, null)
+
+    const untrimmed = trimRowStrings(row, false)
+    assert.equal(untrimmed.NAME, 'padded   ')
+    assert.ok(Buffer.isBuffer(untrimmed.BLOB_COL))
+    assert.deepEqual(untrimmed.BLOB_COL, Buffer.from([0x01, 0x02, 0x03, 0xff]))
+    assert.equal(untrimmed.BUF_COL, existingBuf)
   })
 })

@@ -67,6 +67,216 @@ function fakeCursor(
 }
 
 describe('Db2ReadStream cleanup', () => {
+  it('close() releases the cursor immediately when nobody reads', async () => {
+    const fake = fakeCursor([[{ ID: 1 }]])
+    const { logger } = recordingLogger()
+    let released = 0
+    const s = new Db2ReadStream({
+      cursorPromise: Promise.resolve(fake.cursor),
+      trim: true,
+      logger,
+      onClose: async () => {
+        released++
+      },
+    })
+    s.close()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(fake.closedCount(), 1)
+    assert.equal(released, 1)
+  })
+
+  it('close() ends the stream normally once consumed', async () => {
+    const fake = fakeCursor([[{ ID: 1 }]])
+    const { logger } = recordingLogger()
+    let released = 0
+    const s = new Db2ReadStream({
+      cursorPromise: Promise.resolve(fake.cursor),
+      trim: true,
+      logger,
+      onClose: async () => {
+        released++
+      },
+    })
+    s.on('error', () => assert.fail('must not emit error'))
+    s.close()
+    s.resume()
+    await once(s, 'end')
+    assert.equal(fake.closedCount(), 1)
+    assert.equal(released, 1)
+  })
+
+  it('close() during an in-flight fetch releases the cursor once', async () => {
+    let finishFetch!: (v: OdbcResultLike) => void
+    let closed = 0
+    let released = 0
+    const cursor: OdbcCursorLike = {
+      noData: false,
+      fetch: () =>
+        new Promise<OdbcResultLike>((resolve) => (finishFetch = resolve)),
+      close: async () => {
+        closed++
+      },
+    }
+    const { logger } = recordingLogger()
+    const s = new Db2ReadStream({
+      cursorPromise: Promise.resolve(cursor),
+      trim: true,
+      logger,
+      onClose: async () => {
+        released++
+      },
+    })
+    s.resume()
+    await new Promise((resolve) => setImmediate(resolve))
+    s.close()
+    // the fetch is still pending, so the cursor must not be closed yet
+    assert.equal(closed, 0)
+    finishFetch(makeChunk([{ ID: 1 }]))
+    await once(s, 'end')
+    assert.equal(closed, 1)
+    assert.equal(released, 1)
+  })
+
+  it('close() during an in-flight fetch still releases when nobody reads again', async () => {
+    let finishFetch!: (v: OdbcResultLike) => void
+    let closed = 0
+    let released = 0
+    const cursor: OdbcCursorLike = {
+      noData: false,
+      fetch: () =>
+        new Promise<OdbcResultLike>((resolve) => (finishFetch = resolve)),
+      close: async () => {
+        closed++
+      },
+    }
+    const { logger } = recordingLogger()
+    // a one byte buffer fills on the first chunk, so no further _read is asked
+    const s = new Db2ReadStream({
+      cursorPromise: Promise.resolve(cursor),
+      trim: true,
+      logger,
+      onClose: async () => {
+        released++
+      },
+    })
+    ;(s as any)._readableState.highWaterMark = 1
+    s.read(0)
+    await new Promise((resolve) => setImmediate(resolve))
+    s.close()
+    finishFetch(makeChunk([{ ID: 1 }, { ID: 2 }, { ID: 3 }]))
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.equal(closed, 1)
+    assert.equal(released, 1)
+  })
+
+  it('waits for cursor cleanup before ending and closing when close() is called', async () => {
+    let finishClose!: () => void
+    let closeCalls = 0
+    const cursor: OdbcCursorLike = {
+      noData: false,
+      fetch: async () => makeChunk([{ ID: 1 }]),
+      close: () => {
+        closeCalls++
+        return new Promise<void>((resolve) => (finishClose = resolve))
+      },
+    }
+    const { logger } = recordingLogger()
+    const stream = new Db2ReadStream({
+      cursorPromise: Promise.resolve(cursor),
+      trim: true,
+      logger,
+    })
+    let ended = false
+    let closed = false
+    stream.on('end', () => (ended = true))
+    stream.on('close', () => (closed = true))
+    const end = once(stream, 'end')
+    const close = once(stream, 'close')
+    stream.close()
+    stream.resume()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(closeCalls, 1)
+    assert.equal(ended, false)
+    assert.equal(closed, false)
+    finishClose()
+    await end
+    await close
+    assert.equal(closeCalls, 1)
+  })
+
+  it('closes after an in-flight fetch returns empty even without a consumer', async () => {
+    let finishFetch!: (v: OdbcResultLike) => void
+    let closeCalls = 0
+    const cursor: OdbcCursorLike = {
+      noData: false,
+      fetch: () =>
+        new Promise<OdbcResultLike>((resolve) => (finishFetch = resolve)),
+      close: async () => {
+        closeCalls++
+      },
+    }
+    const { logger } = recordingLogger()
+    const stream = new Db2ReadStream({
+      cursorPromise: Promise.resolve(cursor),
+      trim: true,
+      logger,
+    })
+    stream.read(0)
+    await new Promise((resolve) => setImmediate(resolve))
+    stream.close()
+    finishFetch(makeChunk([]))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(closeCalls, 1)
+  })
+
+  it('waits for an already pending close() when destroyed', async () => {
+    let finishClose!: () => void
+    let closeCalls = 0
+    const cursor: OdbcCursorLike = {
+      noData: true,
+      fetch: async () => makeChunk([]),
+      close: () => {
+        closeCalls++
+        return new Promise<void>((resolve) => (finishClose = resolve))
+      },
+    }
+    const { logger } = recordingLogger()
+    const stream = new Db2ReadStream({
+      cursorPromise: Promise.resolve(cursor),
+      trim: true,
+      logger,
+    })
+    let closed = false
+    stream.on('close', () => (closed = true))
+    const done = once(stream, 'close')
+    stream.close()
+    await new Promise((resolve) => setImmediate(resolve))
+    stream.destroy()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(closed, false)
+    finishClose()
+    await done
+    assert.equal(closeCalls, 1)
+  })
+
+  it('logs instead of emitting an error when close() fails', async () => {
+    const fake = fakeCursor([[{ ID: 1 }]], {
+      closeError: new Error('close failed'),
+    })
+    const { warnings, logger } = recordingLogger()
+    const s = new Db2ReadStream({
+      cursorPromise: Promise.resolve(fake.cursor),
+      trim: true,
+      logger,
+    })
+    s.on('error', () => assert.fail('must not emit error'))
+    s.close()
+    s.resume()
+    await once(s, 'end')
+    assert.equal(warnings.length, 1)
+    assert.equal(warnings[0][0].err.message, 'close failed')
+  })
+
   it('closes the cursor and calls onClose when destroyed before reading', async () => {
     const fake = fakeCursor([[{ ID: 1 }]])
     const { logger } = recordingLogger()
@@ -239,6 +449,70 @@ describe('Db2ReadStream cleanup', () => {
     finishClose()
     await done
     assert.equal(closeCalls, 1)
+  })
+
+  it('waits for cursor cleanup before ending and closing', async () => {
+    let finishClose!: () => void
+    let closeCalls = 0
+    const cursor: OdbcCursorLike = {
+      noData: true,
+      fetch: async () => makeChunk([]),
+      close: () => {
+        closeCalls++
+        return new Promise<void>((resolve) => (finishClose = resolve))
+      },
+    }
+    const { logger } = recordingLogger()
+    const s = new Db2ReadStream({
+      cursorPromise: Promise.resolve(cursor),
+      trim: true,
+      logger,
+    })
+    let ended = false
+    let closed = false
+    s.on('end', () => (ended = true))
+    s.on('close', () => (closed = true))
+    const end = once(s, 'end')
+    const close = once(s, 'close')
+    s.resume()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(closeCalls, 1)
+    assert.equal(ended, false)
+    assert.equal(closed, false)
+    finishClose()
+    await end
+    await close
+    assert.equal(closeCalls, 1)
+  })
+
+  it('closes the cursor once when destroyed during an in-flight fetch', async () => {
+    let finishFetch!: (v: OdbcResultLike) => void
+    let closeCalls = 0
+    let released = 0
+    const cursor: OdbcCursorLike = {
+      noData: false,
+      fetch: () =>
+        new Promise<OdbcResultLike>((resolve) => (finishFetch = resolve)),
+      close: async () => {
+        closeCalls++
+      },
+    }
+    const { logger } = recordingLogger()
+    const s = new Db2ReadStream({
+      cursorPromise: Promise.resolve(cursor),
+      trim: true,
+      logger,
+      onClose: async () => {
+        released++
+      },
+    })
+    s.resume()
+    await new Promise((resolve) => setImmediate(resolve))
+    s.destroy()
+    finishFetch(makeChunk([{ ID: 1 }]))
+    await once(s, 'close')
+    assert.equal(closeCalls, 1)
+    assert.equal(released, 1)
   })
 
   it('logs instead of emitting an error when cursor.close() fails on end', async () => {

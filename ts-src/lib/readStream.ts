@@ -8,6 +8,10 @@ export interface Db2ReadStreamOptions {
   trim: boolean
   logger: Logger
   onClose?: () => Promise<void>
+  objectMode?: boolean
+  rowMode?: 'object' | 'array'
+  columnNames?: string[]
+  chunkSize?: number
 }
 
 export class Db2ReadStream extends Readable {
@@ -15,14 +19,30 @@ export class Db2ReadStream extends Readable {
   private readonly trim: boolean
   private readonly logger: Logger
   private readonly onClose?: () => Promise<void>
+  private readonly objectMode: boolean
+  private readonly rowMode: 'object' | 'array'
+  private readonly chunkSize?: number
+  private columnNames?: string[]
   private cursor: OdbcCursorLike | null = null
   private buffer: unknown[] = []
+  private started = false
+  private endedArray = false
   private reading = false
-  private cursorClosed = false
+  private readPending = false
+  private closedEarly = false
+  private ending = false
   private closePromise: Promise<void> | null = null
 
   constructor(options: Db2ReadStreamOptions) {
-    super({ objectMode: true })
+    const objectMode = options.objectMode ?? false
+    super({ objectMode })
+    this.objectMode = objectMode
+    this.rowMode = options.rowMode ?? 'object'
+    this.chunkSize = options.chunkSize
+    this.columnNames =
+      options.columnNames && options.columnNames.length > 0
+        ? options.columnNames
+        : undefined
     this.cursorPromise = options.cursorPromise
     this.cursorPromise.catch(() => {})
     this.trim = options.trim
@@ -34,7 +54,6 @@ export class Db2ReadStream extends Readable {
     if (this.closePromise) {
       return this.closePromise
     }
-    this.cursorClosed = true
     this.closePromise = (async () => {
       let cursor = this.cursor
       if (!cursor) {
@@ -62,39 +81,191 @@ export class Db2ReadStream extends Readable {
     return this.closePromise
   }
 
+  private finish(): void {
+    if (this.ending || this.destroyed) {
+      return
+    }
+    this.ending = true
+    void this.closeCursor().then(() => {
+      if (!this.destroyed) {
+        this.push(null)
+      }
+    })
+  }
+
+  /**
+   * Ends the stream early. Remaining rows are dropped, the ODBC cursor and its
+   * pooled connection are released, and the stream ends normally without
+   * emitting an error. Release happens immediately unless a fetch is in flight.
+   */
+  close(): void {
+    this.closedEarly = true
+    if (this.destroyed || this.ending) {
+      return
+    }
+    if (!this.reading) {
+      this.finish()
+    }
+  }
+
   override _read(): void {
-    if (this.reading || this.cursorClosed) {
+    if (this.ending || this.destroyed) {
+      return
+    }
+    if (this.closedEarly) {
+      this.finish()
+      return
+    }
+    if (this.reading) {
+      this.readPending = true
       return
     }
     this.reading = true
+    this.readPending = false
     this.pump()
       .catch((err) => {
         this.destroy(err instanceof Error ? err : new Error(String(err)))
       })
       .finally(() => {
         this.reading = false
+        if (this.closedEarly && !this.ending && !this.destroyed) {
+          this.finish()
+        } else if (this.readPending && !this.ending && !this.destroyed) {
+          this.readPending = false
+          this._read()
+        }
       })
+  }
+
+  private finalizeJsonArray(): void {
+    if (this.objectMode || this.closedEarly || this.endedArray) {
+      return
+    }
+    this.endedArray = true
+    if (this.started) {
+      this.push(']')
+    } else {
+      this.started = true
+      this.push('[]')
+    }
   }
 
   private async pump(): Promise<void> {
     if (!this.cursor) {
       this.cursor = await this.cursorPromise
+      if (this.destroyed) {
+        return
+      }
+      if (this.closedEarly) {
+        this.finish()
+        return
+      }
     }
 
-    while (!this.cursorClosed) {
+    if (this.objectMode) {
+      await this.pumpObjects()
+    } else {
+      await this.pumpJson()
+    }
+  }
+
+  private formatRow(row: unknown): unknown {
+    const trimmed = trimRowStrings(row, this.trim)
+    if (
+      this.rowMode === 'array' &&
+      trimmed &&
+      typeof trimmed === 'object' &&
+      !Array.isArray(trimmed)
+    ) {
+      const record = trimmed as Record<string, unknown>
+      if (this.columnNames && this.columnNames.length > 0) {
+        return this.columnNames.map((name) => record[name])
+      }
+      return Object.values(record)
+    }
+    return trimmed
+  }
+
+  private async pumpJson(): Promise<void> {
+    while (!this.ending && !this.destroyed) {
+      if (this.closedEarly) {
+        this.finish()
+        return
+      }
       if (this.buffer.length === 0) {
-        if (this.cursor.noData) {
-          await this.closeCursor()
-          this.push(null)
+        if (this.cursor!.noData) {
+          this.finalizeJsonArray()
+          this.finish()
           return
         }
-        const chunk = await this.cursor.fetch()
-        if (this.cursorClosed) {
+        const chunk = await this.cursor!.fetch()
+        if (this.destroyed) {
+          return
+        }
+        if (this.closedEarly) {
+          this.finish()
+          return
+        }
+        if (!this.columnNames && chunk?.columns && chunk.columns.length > 0) {
+          this.columnNames = chunk.columns.map((c) => c.name)
+        }
+        if (!chunk || chunk.length === 0) {
+          this.finalizeJsonArray()
+          this.finish()
+          return
+        }
+        for (const row of chunk) {
+          this.buffer.push(this.formatRow(row))
+        }
+      }
+
+      const batchSize =
+        this.chunkSize && this.chunkSize > 0
+          ? this.chunkSize
+          : this.buffer.length
+      const batch = this.buffer.splice(0, batchSize)
+
+      const prefix = this.started ? ',' : '['
+      this.started = true
+      const isLast = this.buffer.length === 0 && Boolean(this.cursor!.noData)
+      const suffix = isLast ? ']' : ''
+      if (suffix) {
+        this.endedArray = true
+      }
+      const json =
+        prefix + batch.map((row) => JSON.stringify(row)).join(',') + suffix
+      const canContinue = this.push(json)
+      if (isLast || this.closedEarly) {
+        this.finish()
+        return
+      }
+      if (!canContinue) {
+        return
+      }
+    }
+  }
+
+  private async pumpObjects(): Promise<void> {
+    while (!this.ending && !this.destroyed) {
+      if (this.closedEarly) {
+        this.finish()
+        return
+      }
+      if (this.buffer.length === 0) {
+        if (this.cursor!.noData) {
+          this.finish()
+          return
+        }
+        const chunk = await this.cursor!.fetch()
+        if (this.destroyed) {
+          return
+        }
+        if (this.closedEarly) {
+          this.finish()
           return
         }
         if (!chunk || chunk.length === 0) {
-          await this.closeCursor()
-          this.push(null)
+          this.finish()
           return
         }
         for (const row of chunk) {
@@ -103,14 +274,27 @@ export class Db2ReadStream extends Readable {
       }
 
       while (this.buffer.length > 0) {
-        if (this.cursorClosed) {
+        if (this.destroyed) {
+          return
+        }
+        if (this.closedEarly) {
+          this.finish()
           return
         }
         const row = this.buffer.shift()
         const canContinue = this.push(row)
+        if (this.closedEarly) {
+          this.finish()
+          return
+        }
         if (!canContinue) {
           return
         }
+      }
+
+      if (this.cursor!.noData) {
+        this.finish()
+        return
       }
     }
   }

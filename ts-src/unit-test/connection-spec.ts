@@ -12,6 +12,8 @@ import {
   OdbcPoolLike,
   OdbcResultLike,
   OdbcStatementLike,
+  parseJsonArray,
+  pool,
 } from '../index.js'
 import { createDefaultLogger } from '../lib/logger.js'
 
@@ -302,9 +304,11 @@ describe('Connection & Pool', () => {
     const db = createPoolConnection(mockPool, logger)
     const stream = db.createReadStream('SELECT ID, NAME FROM USERS')
     const rows: unknown[] = []
-    for await (const row of stream) {
-      rows.push(row)
-    }
+    await pipeline(stream, parseJsonArray(), async (parsed) => {
+      for await (const row of parsed) {
+        rows.push(row)
+      }
+    })
 
     assert.deepEqual(rows, [
       { ID: 1, NAME: 'Alice' },
@@ -314,22 +318,28 @@ describe('Connection & Pool', () => {
     assert.equal(state.closed, 1)
   })
 
-  it('supports execute() with asIterable and metadata', async () => {
+  it('supports execute() with asIterable and metadata immediately after execute()', async () => {
     const { conn, state } = createMockOdbcConnection()
     const db = createConnection(conn, logger)
 
     const stmt = await db.execute('SELECT ID, NAME FROM USERS')
-    const rows: unknown[] = []
+    assert.equal(stmt.isQuery(), true)
+
+    const metadata = await stmt.metadata()
+    assert.deepEqual(metadata, [
+      { name: 'ID', typeName: 'INTEGER', precision: 10, scale: 0 },
+      { name: 'NAME', typeName: 'CHAR', precision: 20, scale: 0 },
+    ])
+
+    const rows: unknown[][] = []
     for await (const row of stmt.asIterable()) {
       rows.push(row)
     }
 
     assert.deepEqual(rows, [
-      { ID: 1, NAME: 'Alice' },
-      { ID: 2, NAME: 'Bob' },
+      [1, 'Alice'],
+      [2, 'Bob'],
     ])
-    assert.equal(stmt.metadata().length, 2)
-    assert.equal(stmt.metadata()[0].name, 'ID')
     assert.equal(state.cursorClosed, 1)
   })
 
@@ -467,33 +477,82 @@ describe('Connection & Pool', () => {
     assert.equal(stmtClosed, 1)
   })
 
-  it('supports execute() with asArray, asStream, and early close()', async () => {
+  it('supports execute() with asArray, asStream, asObjectStream, and early close()', async () => {
     const { conn, state } = createMockOdbcConnection()
     const db = createConnection(conn, logger)
 
     const stmt1 = await db.execute('SELECT ID, NAME FROM USERS')
-    const arr = await stmt1.asArray<{ ID: number; NAME: string }>()
+    assert.equal(stmt1.isQuery(), true)
+    const arr = await stmt1.asArray()
     assert.deepEqual(arr, [
-      { ID: 1, NAME: 'Alice' },
-      { ID: 2, NAME: 'Bob' },
+      [1, 'Alice'],
+      [2, 'Bob'],
     ])
     assert.equal(state.cursorClosed, 1)
 
     const stmt2 = await db.execute('SELECT ID, NAME FROM USERS')
     const rows: unknown[] = []
-    for await (const row of stmt2.asStream()) {
-      rows.push(row)
-    }
+    await pipeline(
+      stmt2.asStream({ bufferSize: 1 }),
+      parseJsonArray(),
+      async (parsed) => {
+        for await (const row of parsed) {
+          rows.push(row)
+        }
+      },
+    )
     assert.deepEqual(rows, [
-      { ID: 1, NAME: 'Alice' },
-      { ID: 2, NAME: 'Bob' },
+      [1, 'Alice'],
+      [2, 'Bob'],
     ])
     assert.equal(state.cursorClosed, 2)
 
     const stmt3 = await db.execute('SELECT ID, NAME FROM USERS')
-    await stmt3.close()
-    await stmt3.close()
+    const objStream = await stmt3.asObjectStream({ trim: false })
+    const objects: unknown[] = []
+    for await (const row of objStream) {
+      objects.push(row)
+    }
+    assert.deepEqual(objects, [
+      { ID: 1, NAME: 'Alice   ' },
+      { ID: 2, NAME: 'Bob     ' },
+    ])
     assert.equal(state.cursorClosed, 3)
+
+    const stmt4 = await db.execute('SELECT ID, NAME FROM USERS')
+    await stmt4.close()
+    await stmt4.close()
+    assert.equal(state.cursorClosed, 4)
+  })
+
+  it('supports execute() for non-query DML with isQuery() and updated() releasing pooled connection', async () => {
+    const { conn, state } = createMockOdbcConnection({
+      async query(sql, params, options) {
+        state.queries.push({ sql, params, options })
+        return makeResult([], { count: 3 }) as any
+      },
+    })
+    const mockPool: OdbcPoolLike = {
+      async connect() {
+        return conn
+      },
+      async query() {
+        return makeResult([]) as any
+      },
+      async close() {},
+    }
+    const db = createPoolConnection(mockPool, logger)
+
+    const stmt = await db.execute('UPDATE USERS SET NAME = ? WHERE ID = ?', [
+      'Alice',
+      1,
+    ])
+    assert.equal(stmt.isQuery(), false)
+    assert.deepEqual(await stmt.metadata(), [])
+    const count = await stmt.updated()
+    assert.equal(count, 3)
+    assert.equal(state.closed, 1)
+    assert.equal(state.queries[0].options, undefined)
   })
 
   it('releases pooled connection when execute() or createReadStream() fails', async () => {
@@ -582,5 +641,166 @@ describe('Connection & Pool', () => {
 
     await db.close()
     assert.equal(poolClosed, 1)
+  })
+
+  it('reports isInMemory() as false on connections and inside transactions', async () => {
+    const { conn } = createMockOdbcConnection()
+    const directDb = createConnection(conn, logger)
+    assert.equal(directDb.isInMemory(), false)
+    const directTxInMemory = await directDb.transaction(async (tx) =>
+      tx.isInMemory(),
+    )
+    assert.equal(directTxInMemory, false)
+
+    const mockPool: OdbcPoolLike = {
+      async connect() {
+        return conn
+      },
+      async query() {
+        return makeResult([]) as any
+      },
+      async close() {},
+    }
+    const poolDb = createPoolConnection(mockPool, logger)
+    assert.equal(poolDb.isInMemory(), false)
+    const poolTxInMemory = await poolDb.transaction(async (tx) =>
+      tx.isInMemory(),
+    )
+    assert.equal(poolTxInMemory, false)
+  })
+
+  describe('lazy pool initialization', () => {
+    it('defers factory call until first operation and caches the pool', async () => {
+      const { conn } = createMockOdbcConnection()
+      let factoryCalls = 0
+      let poolClosed = 0
+      const mockPool: OdbcPoolLike = {
+        async connect() {
+          return conn
+        },
+        async query() {
+          return makeResult([]) as any
+        },
+        async close() {
+          poolClosed++
+        },
+      }
+
+      const db = createPoolConnection(async () => {
+        factoryCalls++
+        return mockPool
+      }, logger)
+
+      assert.equal(factoryCalls, 0)
+
+      await Promise.all([db.query('SELECT 1'), db.query('SELECT 2')])
+      assert.equal(factoryCalls, 1)
+
+      await db.query('SELECT 3')
+      assert.equal(factoryCalls, 1)
+
+      await db.close()
+      assert.equal(poolClosed, 1)
+    })
+
+    it('close() before first operation does not initialize the pool', async () => {
+      let factoryCalls = 0
+      const db = createPoolConnection(async () => {
+        factoryCalls++
+        throw new Error('should not be called')
+      }, logger)
+
+      await db.close()
+      assert.equal(factoryCalls, 0)
+
+      await assert.rejects(() => db.query('SELECT 1'), /Pool has been closed/)
+      assert.equal(factoryCalls, 0)
+    })
+
+    it('close() during in-flight initialization closes the pool and rejects waiter', async () => {
+      const { conn } = createMockOdbcConnection()
+      let poolClosed = 0
+      let resolveFactory!: (p: OdbcPoolLike) => void
+      const mockPool: OdbcPoolLike = {
+        async connect() {
+          return conn
+        },
+        async query() {
+          return makeResult([]) as any
+        },
+        async close() {
+          poolClosed++
+        },
+      }
+
+      const db = createPoolConnection(
+        () =>
+          new Promise<OdbcPoolLike>((resolve) => {
+            resolveFactory = resolve
+          }),
+        logger,
+      )
+
+      const queryPromise = db.query('SELECT 1')
+      const closePromise = db.close()
+
+      resolveFactory(mockPool)
+
+      await closePromise
+      assert.equal(poolClosed, 1)
+      await assert.rejects(() => queryPromise, /Pool has been closed/)
+    })
+
+    it('surfaces OperationalError on connection failure and allows retry', async () => {
+      const { conn } = createMockOdbcConnection()
+      let attempts = 0
+      const mockPool: OdbcPoolLike = {
+        async connect() {
+          return conn
+        },
+        async query() {
+          return makeResult([]) as any
+        },
+        async close() {},
+      }
+
+      const db = createPoolConnection(async () => {
+        attempts++
+        if (attempts === 1) {
+          throw Object.assign(new Error('Error connecting to database'), {
+            odbcErrors: [
+              {
+                state: '08001',
+                code: 11001,
+                message: 'Communication link failure',
+              },
+            ],
+          })
+        }
+        return mockPool
+      }, logger)
+
+      await assert.rejects(
+        () => db.query('SELECT 1'),
+        (err: unknown) => {
+          assert.ok(isOops(err))
+          assert.equal(err.category, 'OperationalError')
+          return true
+        },
+      )
+      assert.equal(attempts, 1)
+
+      const rows = await db.query('SELECT 1')
+      assert.equal(attempts, 2)
+      assert.ok(Array.isArray(rows))
+
+      await db.close()
+    })
+
+    it('pool() returns Connection synchronously and close() is safe before use', async () => {
+      const db = pool({ host: 'nohost' })
+      assert.equal(db.isInMemory(), false)
+      await db.close()
+    })
   })
 })

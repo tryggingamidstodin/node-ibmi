@@ -1,6 +1,8 @@
+import { Readable } from 'node:stream'
 import { handleError } from './handleError.js'
 import { Logger } from './logger.js'
 import {
+  OdbcColumnMeta,
   OdbcConnectionLike,
   OdbcCursorLike,
   OdbcResultLike,
@@ -10,10 +12,11 @@ import { Db2ReadStream } from './readStream.js'
 import { insertListInOneStatement } from './sqlutil.js'
 import {
   BaseConnection,
-  ColumnMetadata,
+  Metadata,
   Param,
   ReadStreamOptions,
   Statement,
+  StatementStreamOptions,
 } from './types.js'
 import { createDb2WriteStream } from './writeStream.js'
 
@@ -29,23 +32,129 @@ export interface OdbcExecutor {
   }>
 }
 
-function mapColumns(result?: OdbcResultLike): ColumnMetadata[] {
-  if (!result?.columns) {
+export type InsertListFn = <T extends { [K in keyof T]: Param }>(
+  connection: Pick<BaseConnection, 'query'>,
+  tableName: string,
+  idColumn: string,
+  rows: T[],
+) => Promise<number[]>
+
+export interface BaseConnectionOptions {
+  insertList?: InsertListFn
+  inMemory?: boolean
+}
+
+const ODBC_TYPE_NAMES: Record<number, string> = {
+  [-10]: 'WLONGVARCHAR',
+  [-9]: 'WVARCHAR',
+  [-8]: 'WCHAR',
+  [-7]: 'BIT',
+  [-6]: 'TINYINT',
+  [-5]: 'BIGINT',
+  [-4]: 'LONGVARBINARY',
+  [-3]: 'VARBINARY',
+  [-2]: 'BINARY',
+  [-1]: 'LONGVARCHAR',
+  1: 'CHAR',
+  2: 'NUMERIC',
+  3: 'DECIMAL',
+  4: 'INTEGER',
+  5: 'SMALLINT',
+  6: 'FLOAT',
+  7: 'REAL',
+  8: 'DOUBLE',
+  9: 'DATETIME',
+  12: 'VARCHAR',
+  16: 'BOOLEAN',
+  91: 'DATE',
+  92: 'TIME',
+  93: 'TIMESTAMP',
+}
+
+export function odbcDataTypeToName(
+  dataType: number,
+  dataTypeName?: string,
+): string {
+  const mapped = ODBC_TYPE_NAMES[dataType]
+  if (mapped) {
+    return mapped
+  }
+  if (dataTypeName) {
+    return dataTypeName
+      .trim()
+      .toUpperCase()
+      .replace(/^SQL_TYPE_/, '')
+      .replace(/^SQL_/, '')
+  }
+  return 'UNKNOWN'
+}
+
+function mapColumns(columns?: OdbcColumnMeta[]): Metadata[] {
+  if (!columns) {
     return []
   }
-  return result.columns.map((c) => ({
+  return columns.map((c) => ({
     name: c.name,
-    dataType: c.dataType,
-    columnSize: c.columnSize,
-    decimalDigits: c.decimalDigits,
-    nullable: Boolean(c.nullable),
+    typeName: odbcDataTypeToName(c.dataType, c.dataTypeName),
+    precision: c.columnSize,
+    scale: c.decimalDigits,
   }))
+}
+
+const QUERY_START_RE =
+  /^(?:SELECT|VALUES|WITH|TABLE|SHOW|EXPLAIN|DESCRIBE|PRAGMA)\b/i
+const RETURNING_RE = /\bRETURNING\b/i
+
+function stripLeadingSqlComments(sql: string): string {
+  let s = sql.trimStart()
+  while (true) {
+    if (s.startsWith('--')) {
+      const nl = s.indexOf('\n')
+      if (nl === -1) {
+        return ''
+      }
+      s = s.slice(nl + 1).trimStart()
+    } else if (s.startsWith('/*')) {
+      const end = s.indexOf('*/')
+      if (end === -1) {
+        return ''
+      }
+      s = s.slice(end + 2).trimStart()
+    } else {
+      break
+    }
+  }
+  return s
+}
+
+function isQuerySql(sql: string): boolean {
+  const cleaned = stripLeadingSqlComments(sql)
+  if (QUERY_START_RE.test(cleaned)) {
+    return true
+  }
+  const withoutStrings = cleaned.replace(/'(?:''|[^'])*'/g, "''")
+  return RETURNING_RE.test(withoutStrings)
+}
+
+function rowToTuple(
+  row: Record<string, unknown>,
+  columnNames: string[] | undefined,
+  trim: boolean,
+): unknown[] {
+  const trimmed = trimRowStrings(row, trim)
+  if (columnNames && columnNames.length > 0) {
+    return columnNames.map((name) => trimmed[name])
+  }
+  return Object.values(trimmed)
 }
 
 export function createBaseConnection(
   executor: OdbcExecutor,
   logger: Logger,
+  options: BaseConnectionOptions = {},
 ): BaseConnection {
+  const insertListFn = options.insertList ?? insertListInOneStatement
+  const inMemory = options.inMemory ?? false
   const baseConnection: BaseConnection = {
     async query<T = Record<string, unknown>>(
       sql: string,
@@ -200,16 +309,16 @@ export function createBaseConnection(
       idColumn: string,
       rows: T[],
     ): Promise<number[]> {
-      return insertListInOneStatement(baseConnection, tableName, idColumn, rows)
+      return insertListFn(baseConnection, tableName, idColumn, rows)
     },
 
     async execute(
       sql: string,
       params: Param[] = [],
-      options: ReadStreamOptions = {},
+      options: StatementStreamOptions = {},
     ): Promise<Statement> {
       const normalized = normalizeParams(params)
-      const fetchSize = options.fetchSize ?? 100
+      const fetchSize = options.fetchSize ?? options.bufferSize ?? 100
       const trim = options.trim ?? true
       logger.debug(
         { sql, state: 'starting', parameterCount: normalized.length },
@@ -223,15 +332,82 @@ export function createBaseConnection(
 
       try {
         acquired = await executor.acquireConnection()
+
+        if (!isQuerySql(sql)) {
+          const result = (await acquired.conn.query(
+            sql,
+            normalized,
+          )) as OdbcResultLike
+          const affectedCount =
+            typeof result.count === 'number' ? result.count : 0
+          let closed = false
+
+          const close = async () => {
+            if (closed) {
+              return
+            }
+            closed = true
+            await acquired?.release()
+          }
+
+          const statement: Statement = {
+            isQuery: () => false,
+            async metadata() {
+              return []
+            },
+            async asArray() {
+              await close()
+              return []
+            },
+            asIterable() {
+              return {
+                [Symbol.asyncIterator]() {
+                  return {
+                    async next() {
+                      await close()
+                      return { done: true as const, value: undefined }
+                    },
+                  }
+                },
+              }
+            },
+            asStream() {
+              const stream = Readable.from(['[]'])
+              stream.on('end', () => {
+                void close()
+              })
+              return stream
+            },
+            async asObjectStream() {
+              await close()
+              return Readable.from([], { objectMode: true })
+            },
+            async updated() {
+              await close()
+              return affectedCount
+            },
+            close,
+          }
+          return statement
+        }
+
         const cursor = (await acquired.conn.query(sql, normalized, {
           cursor: true,
           fetchSize,
         })) as OdbcCursorLike
 
         let closed = false
-        let cachedMetadata: ColumnMetadata[] = []
+        let cachedMetadata: Metadata[] | null = cursor.columns
+          ? mapColumns(cursor.columns)
+          : null
+        const prefetchedChunks: OdbcResultLike[] = []
+        let activeStream: Db2ReadStream | undefined
 
         const close = async () => {
+          if (activeStream) {
+            activeStream.close()
+            return
+          }
           if (closed) {
             return
           }
@@ -243,25 +419,80 @@ export function createBaseConnection(
           }
         }
 
-        const statement: Statement = {
-          metadata() {
-            return cachedMetadata
+        const fetchNextChunk = async (): Promise<OdbcResultLike> => {
+          if (prefetchedChunks.length > 0) {
+            return prefetchedChunks.shift()!
+          }
+          const chunk = await cursor.fetch()
+          if (cachedMetadata === null && chunk?.columns) {
+            cachedMetadata = mapColumns(chunk.columns)
+          }
+          return chunk
+        }
+
+        const hasNoData = (): boolean =>
+          prefetchedChunks.length === 0 && Boolean(cursor.noData)
+
+        const wrappedCursor: OdbcCursorLike = {
+          get noData() {
+            return hasNoData()
           },
-          async asArray<T = Record<string, unknown>>(): Promise<T[]> {
-            const rows: T[] = []
+          fetch: fetchNextChunk,
+          close: () => cursor.close(),
+        }
+
+        const getMetadata = async (): Promise<Metadata[]> => {
+          if (cachedMetadata !== null) {
+            return cachedMetadata
+          }
+          if (closed || cursor.noData) {
+            cachedMetadata = []
+            return cachedMetadata
+          }
+          try {
+            const chunk = await cursor.fetch()
+            cachedMetadata = mapColumns(chunk?.columns)
+            if (chunk && chunk.length > 0) {
+              prefetchedChunks.push(chunk)
+            }
+            return cachedMetadata
+          } catch (err) {
+            return handleError({ sql, params })(err)
+          }
+        }
+
+        const getColumnNames = (): string[] | undefined =>
+          cachedMetadata && cachedMetadata.length > 0
+            ? cachedMetadata.map((m) => m.name)
+            : undefined
+
+        const statement: Statement = {
+          isQuery: () => true,
+          metadata: getMetadata,
+          async asArray(): Promise<unknown[][]> {
+            const startTime = process.hrtime.bigint()
+            const rows: unknown[][] = []
             try {
-              while (!cursor.noData) {
-                const chunk = await cursor.fetch()
-                if (cachedMetadata.length === 0) {
-                  cachedMetadata = mapColumns(chunk)
-                }
+              while (!hasNoData()) {
+                const chunk = await fetchNextChunk()
                 if (!chunk || chunk.length === 0) {
                   break
                 }
+                const columnNames = getColumnNames()
                 for (const row of chunk) {
-                  rows.push(trimRowStrings(row as T, trim))
+                  rows.push(rowToTuple(row, columnNames, trim))
                 }
               }
+              logger.info(
+                {
+                  sql,
+                  state: 'finished',
+                  duration: Number(process.hrtime.bigint() - startTime),
+                  parameterCount: normalized.length,
+                  resultSize: rows.length,
+                },
+                'DB2 ODBC query executed',
+              )
               return rows
             } catch (err) {
               return handleError({ sql, params })(err)
@@ -269,22 +500,30 @@ export function createBaseConnection(
               await close()
             }
           },
-          asIterable<T = Record<string, unknown>>(): AsyncIterable<T> {
+          asIterable(): AsyncIterable<unknown[]> {
+            const startTime = process.hrtime.bigint()
             return {
               async *[Symbol.asyncIterator]() {
                 try {
-                  while (!cursor.noData) {
-                    const chunk = await cursor.fetch()
-                    if (cachedMetadata.length === 0) {
-                      cachedMetadata = mapColumns(chunk)
-                    }
+                  while (!hasNoData()) {
+                    const chunk = await fetchNextChunk()
                     if (!chunk || chunk.length === 0) {
                       break
                     }
+                    const columnNames = getColumnNames()
                     for (const row of chunk) {
-                      yield trimRowStrings(row as T, trim)
+                      yield rowToTuple(row, columnNames, trim)
                     }
                   }
+                  logger.info(
+                    {
+                      sql,
+                      state: 'finished',
+                      duration: Number(process.hrtime.bigint() - startTime),
+                      parameterCount: normalized.length,
+                    },
+                    'DB2 ODBC query as iterable executed',
+                  )
                 } catch (err) {
                   handleError({ sql, params })(err)
                 } finally {
@@ -293,10 +532,16 @@ export function createBaseConnection(
               },
             }
           },
-          asStream(streamOptions?: ReadStreamOptions) {
-            return new Db2ReadStream({
-              cursorPromise: Promise.resolve(cursor),
+          asStream(streamOptions?: StatementStreamOptions) {
+            const startTime = process.hrtime.bigint()
+            const chunkSize =
+              streamOptions?.fetchSize ?? streamOptions?.bufferSize
+            activeStream = new Db2ReadStream({
+              cursorPromise: Promise.resolve(wrappedCursor),
               trim: streamOptions?.trim ?? trim,
+              rowMode: 'array',
+              columnNames: getColumnNames(),
+              chunkSize,
               logger,
               onClose: async () => {
                 if (!closed) {
@@ -305,6 +550,49 @@ export function createBaseConnection(
                 }
               },
             })
+            activeStream.on('end', () => {
+              logger.info(
+                {
+                  sql,
+                  state: 'finished',
+                  duration: Number(process.hrtime.bigint() - startTime),
+                  parameterCount: normalized.length,
+                },
+                'DB2 ODBC query as stream ended',
+              )
+            })
+            return activeStream
+          },
+          async asObjectStream(streamOptions?: StatementStreamOptions) {
+            const startTime = process.hrtime.bigint()
+            activeStream = new Db2ReadStream({
+              cursorPromise: Promise.resolve(wrappedCursor),
+              trim: streamOptions?.trim ?? trim,
+              objectMode: true,
+              logger,
+              onClose: async () => {
+                if (!closed) {
+                  closed = true
+                  await acquired?.release()
+                }
+              },
+            })
+            activeStream.on('end', () => {
+              logger.info(
+                {
+                  sql,
+                  state: 'finished',
+                  duration: Number(process.hrtime.bigint() - startTime),
+                  parameterCount: normalized.length,
+                },
+                'DB2 ODBC query as object stream ended',
+              )
+            })
+            return activeStream
+          },
+          async updated() {
+            await close()
+            return 0
           },
           close,
         }
@@ -433,6 +721,10 @@ export function createBaseConnection(
       } catch (err) {
         return handleError({ sql, params })(err)
       }
+    },
+
+    isInMemory() {
+      return inMemory
     },
   }
 

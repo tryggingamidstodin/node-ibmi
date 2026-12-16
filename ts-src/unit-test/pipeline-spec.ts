@@ -5,6 +5,7 @@ import { pipeline, Transform } from 'node:stream'
 import { Db2ReadStream } from '../lib/readStream.js'
 import { createDefaultLogger } from '../lib/logger.js'
 import { OdbcCursorLike, OdbcResultLike } from '../lib/odbcAdapter.js'
+import { parseJsonArray } from '../lib/streamTransformers.js'
 
 function closeEvent(s: NodeJS.EventEmitter) {
   return new Promise<void>((resolve) => s.once('close', () => resolve()))
@@ -67,7 +68,7 @@ function rowPipeline(
       }
     },
   })
-  const out = pipeline(source, transformer, () => undefined)
+  const out = pipeline(source, parseJsonArray(), transformer, () => undefined)
   return { source, out, releasedCount: () => released }
 }
 
@@ -144,5 +145,34 @@ describe('stream pipeline', () => {
     await sourceClosed
     assert.equal(fake.closedCount(), 1)
     assert.equal(releasedCount(), 1)
+  })
+
+  it('supports objectMode: true directly on Db2ReadStream', async () => {
+    const fake = fakeCursor([
+      [
+        { ID: 1, NAME: 'a   ' },
+        { ID: 2, NAME: 'b   ' },
+      ],
+      [{ ID: 3, NAME: 'c   ' }],
+    ])
+    let released = 0
+    const source = new Db2ReadStream({
+      cursorPromise: Promise.resolve(fake.cursor),
+      trim: true,
+      logger: createDefaultLogger(),
+      objectMode: true,
+      onClose: async () => {
+        released++
+      },
+    })
+    const rows: unknown[] = []
+    for await (const row of source) rows.push(row)
+    assert.deepEqual(rows, [
+      { ID: 1, NAME: 'a' },
+      { ID: 2, NAME: 'b' },
+      { ID: 3, NAME: 'c' },
+    ])
+    assert.equal(fake.closedCount(), 1)
+    assert.equal(released, 1)
   })
 })

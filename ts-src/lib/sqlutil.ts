@@ -40,3 +40,25 @@ export async function insertListInOneStatement<
     return Number(val)
   })
 }
+
+export async function insertListReturning<T extends { [K in keyof T]: Param }>(
+  connection: Pick<BaseConnection, 'query'>,
+  tableName: string,
+  idColumn: string,
+  rows: T[],
+): Promise<number[]> {
+  if (!rows || rows.length === 0) {
+    return []
+  }
+  const sql = `${toInsertSql(tableName, rows)} RETURNING ${idColumn}`
+  const params: Param[] = []
+  for (const record of rows) {
+    params.push(...(Object.values(record) as Param[]))
+  }
+  const idList = await connection.query<Record<string, unknown>>(sql, params)
+  const upperCol = idColumn.toUpperCase()
+  return idList.map((row) => {
+    const val = row[upperCol] ?? row[idColumn]
+    return Number(val)
+  })
+}

@@ -1,6 +1,7 @@
 import { after, before, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { Connection, pool } from '../index.js'
+import { pipeline } from 'node:stream/promises'
+import { Connection, parseJsonArray, pool } from '../index.js'
 
 const hasCredentials = Boolean(
   process.env.AS400_HOST &&
@@ -33,8 +34,8 @@ interface LargeDatasetRow {
 describe('DB2 ODBC integration', { skip: !hasCredentials }, () => {
   let db: Connection
 
-  before(async () => {
-    db = await pool({
+  before(() => {
+    db = pool({
       host: process.env.AS400_HOST,
       user: process.env.AS400_USERNAME,
       password: process.env.AS400_PASSWORD,
@@ -78,15 +79,17 @@ describe('DB2 ODBC integration', { skip: !hasCredentials }, () => {
     let firstRow: LargeDatasetRow | undefined
     let lastRow: LargeDatasetRow | undefined
 
-    for await (const rawRow of stream) {
-      const row = rawRow as LargeDatasetRow
-      count++
-      assert.equal(Number(row.ROW_NUM), count)
-      if (count === 1) {
-        firstRow = row
+    await pipeline(stream, parseJsonArray(), async (rows) => {
+      for await (const rawRow of rows) {
+        const row = rawRow as LargeDatasetRow
+        count++
+        assert.equal(Number(row.ROW_NUM), count)
+        if (count === 1) {
+          firstRow = row
+        }
+        lastRow = row
       }
-      lastRow = row
-    }
+    })
 
     assert.equal(count, LARGE_DATASET_SIZE)
     assert.equal(firstRow?.LABEL, 'ROW-1')
@@ -97,21 +100,24 @@ describe('DB2 ODBC integration', { skip: !hasCredentials }, () => {
     const stmt = await db.execute(LARGE_DATASET_SQL, [], {
       fetchSize: 1000,
     })
+    assert.equal(stmt.isQuery(), true)
+
+    const metadata = await stmt.metadata()
+    assert.deepEqual(
+      metadata.map((col) => col.name),
+      ['ROW_NUM', 'LABEL'],
+    )
 
     let count = 0
-    let lastRow: LargeDatasetRow | undefined
+    let lastRow: unknown[] | undefined
 
-    for await (const row of stmt.asIterable<LargeDatasetRow>()) {
+    for await (const row of stmt.asIterable()) {
       count++
-      assert.equal(Number(row.ROW_NUM), count)
+      assert.equal(Number(row[0]), count)
       lastRow = row
     }
 
     assert.equal(count, LARGE_DATASET_SIZE)
-    assert.equal(lastRow?.LABEL, `ROW-${LARGE_DATASET_SIZE}`)
-    assert.deepEqual(
-      stmt.metadata().map((col) => col.name),
-      ['ROW_NUM', 'LABEL'],
-    )
+    assert.equal(lastRow?.[1], `ROW-${LARGE_DATASET_SIZE}`)
   })
 })

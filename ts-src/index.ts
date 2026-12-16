@@ -5,9 +5,16 @@ import type {
   ErrorContext,
   SqlErrorInfo,
 } from './lib/handleError.js'
+import {
+  createInMemoryConnection,
+  createSqliteOdbcConnection,
+  type InMemoryConnection,
+  type PgmMock,
+} from './lib/inMemoryConnection.js'
 import { createDefaultLogger, type Logger } from './lib/logger.js'
 import { loadOdbcDriver, type OdbcPoolConfig } from './lib/odbcAdapter.js'
 import { createOdbcPool } from './lib/pool.js'
+import { parseJsonArray } from './lib/streamTransformers.js'
 import type {
   Connection,
   ConnectionConfig,
@@ -18,10 +25,20 @@ import type {
 export {
   buildConnectionString,
   createConnection,
+  createInMemoryConnection,
   createOdbcPool,
   createPoolConnection,
+  createSqliteOdbcConnection,
+  parseJsonArray,
 }
-export type { ChainedSqlError, ErrorContext, Logger, SqlErrorInfo }
+export type {
+  ChainedSqlError,
+  ErrorContext,
+  InMemoryConnection,
+  Logger,
+  PgmMock,
+  SqlErrorInfo,
+}
 export * from './lib/types.js'
 export type {
   OdbcConnectionConfig,
@@ -44,11 +61,10 @@ export async function connect(
   return createConnection(odbcConn, options.logger ?? createDefaultLogger())
 }
 
-export async function pool(
+export function pool(
   config: PoolConfig = {},
   options: IbmiOptions = {},
-): Promise<Connection> {
-  const driver = await loadOdbcDriver()
+): Connection {
   const connectionString = buildConnectionString(config)
   const logger = options.logger ?? createDefaultLogger()
   const poolConfig: OdbcPoolConfig = {
@@ -69,6 +85,12 @@ export async function pool(
       reuseConnections: config.reuseConnections,
     }),
   }
-  const odbcPool = await createOdbcPool(driver, poolConfig, logger)
-  return createPoolConnection(odbcPool, logger)
+  return createPoolConnection(async () => {
+    const driver = await loadOdbcDriver()
+    return createOdbcPool(driver, poolConfig, logger)
+  }, logger)
+}
+
+export function useInMemoryDb(options: IbmiOptions = {}): InMemoryConnection {
+  return createInMemoryConnection(options.logger ?? createDefaultLogger())
 }

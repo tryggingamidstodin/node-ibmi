@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { pipeline } from 'node:stream/promises'
 import { after, before, describe, it } from 'node:test'
-import { BaseConnection, Connection } from '../index.js'
+import { BaseConnection, Connection, parseJsonArray } from '../index.js'
 import { createTestPool, hasCredentials } from './db.js'
 
 // Simulates the IBM i dropping a connection while it sits idle in the pool by
@@ -20,8 +21,8 @@ describe(
   () => {
     let admin: Connection
 
-    before(async () => {
-      admin = await createTestPool()
+    before(() => {
+      admin = createTestPool()
     })
 
     after(async () => {
@@ -42,7 +43,7 @@ describe(
       db: Connection
       deadJob: string
     }> {
-      const db = await createTestPool()
+      const db = createTestPool()
       const deadJob = await jobName(db)
       await endJob(deadJob)
       return { db, deadJob }
@@ -72,9 +73,15 @@ describe(
       const { db } = await poolWithDeadConnection()
       try {
         const rows: unknown[] = []
-        for await (const chunk of db.createReadStream(jobNameSql)) {
-          rows.push(chunk)
-        }
+        await pipeline(
+          db.createReadStream(jobNameSql),
+          parseJsonArray(),
+          async (parsed) => {
+            for await (const row of parsed) {
+              rows.push(row)
+            }
+          },
+        )
         assert.ok(rows.length > 0)
       } finally {
         await db.close()
@@ -94,7 +101,7 @@ describe(
     })
 
     it('skips several dead connections in the pool', async () => {
-      const db = await createTestPool()
+      const db = createTestPool()
       try {
         const jobs = new Set(
           await Promise.all([1, 2, 3, 4].map(() => jobName(db))),
@@ -113,7 +120,7 @@ describe(
     })
 
     it('does not hide errors that are not connection errors', async () => {
-      const db = await createTestPool()
+      const db = createTestPool()
       try {
         await assert.rejects(() =>
           db.query('select * from table_that_does_not_exist'),

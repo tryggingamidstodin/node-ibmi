@@ -86,4 +86,25 @@ describe('logger is passed to Db2ReadStream', () => {
     await tick()
     assertLogged(warnings)
   })
+
+  it('by statement asObjectStream', async () => {
+    const { warnings, logger } = recordingLogger()
+    const con = createConnection(fakeOdbcConnection(), logger)
+    const statement = await con.execute('select 1')
+    const stream = await statement.asObjectStream()
+    stream.resume()
+    await once(stream, 'end')
+    await tick()
+    assertLogged(warnings)
+  })
+
+  it('by getTablesAsStream', async () => {
+    const { warnings, logger } = recordingLogger()
+    const con = createConnection(fakeOdbcConnection(), logger)
+    const stream = con.getTablesAsStream({ schema: 'S' })
+    stream.resume()
+    await once(stream, 'end')
+    await tick()
+    assertLogged(warnings)
+  })
 })

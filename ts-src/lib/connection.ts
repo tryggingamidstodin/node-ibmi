@@ -1,13 +1,22 @@
-import { createBaseConnection, OdbcExecutor } from './baseConnection.js'
+import {
+  BaseConnectionOptions,
+  createBaseConnection,
+  OdbcExecutor,
+} from './baseConnection.js'
 import { createDataQ, createKeyedDataQ } from './dataq.js'
 import { createIfs } from './ifs.js'
 import { Logger } from './logger.js'
+import { createMetadataMethods } from './metadata.js'
+import { openMessageFile } from './msgf.js'
+import { openMessageQ } from './msgq.js'
 import { OdbcConnectionLike, OdbcPoolLike } from './odbcAdapter.js'
 import { createProgramRunner } from './pgm.js'
 import {
   Connection,
   DataQOptions,
   DataQPathOptions,
+  MessageFileHandlerOptions,
+  MessageQOptions,
   PgmParamType,
   ProgramDefinitionOptions,
   ProgramRunner,
@@ -48,8 +57,13 @@ async function runTransaction<T>(
   conn: OdbcConnectionLike,
   logger: Logger,
   fn: TransactionFn<T>,
+  options?: BaseConnectionOptions,
 ): Promise<T> {
-  const txBase = createBaseConnection(createDirectExecutor(conn), logger)
+  const txBase = createBaseConnection(
+    createDirectExecutor(conn),
+    logger,
+    options,
+  )
   await conn.beginTransaction()
   try {
     const result = await fn(txBase)
@@ -90,6 +104,12 @@ function createProgramAndIfsMethods(executor: OdbcExecutor, logger: Logger) {
     createKeyedDataQ(options: DataQOptions | DataQPathOptions) {
       return createKeyedDataQ(executor, logger, options)
     },
+    openMessageFile(params: MessageFileHandlerOptions) {
+      return openMessageFile(executor, logger, params)
+    },
+    openMessageQ(params: MessageQOptions) {
+      return openMessageQ(executor, logger, params)
+    },
     ifs() {
       return createIfs(executor, logger)
     },
@@ -99,14 +119,16 @@ function createProgramAndIfsMethods(executor: OdbcExecutor, logger: Logger) {
 export function createConnection(
   odbcConnection: OdbcConnectionLike,
   logger: Logger,
+  options?: BaseConnectionOptions,
 ): Connection {
   const executor = createDirectExecutor(odbcConnection)
-  const base = createBaseConnection(executor, logger)
+  const base = createBaseConnection(executor, logger, options)
   return {
     ...base,
+    ...createMetadataMethods(executor, logger),
     ...createProgramAndIfsMethods(executor, logger),
     transaction<T>(fn: TransactionFn<T>): Promise<T> {
-      return runTransaction(odbcConnection, logger, fn)
+      return runTransaction(odbcConnection, logger, fn, options)
     },
     close() {
       return odbcConnection.close()
@@ -114,17 +136,82 @@ export function createConnection(
   }
 }
 
+function createLazyPool(factory: () => Promise<OdbcPoolLike>): OdbcPoolLike {
+  let poolPromise: Promise<OdbcPoolLike> | undefined
+  let closePromise: Promise<void> | undefined
+  let closed = false
+
+  const getPool = (): Promise<OdbcPoolLike> => {
+    if (closed) {
+      return Promise.reject(new Error('Pool has been closed'))
+    }
+    if (!poolPromise) {
+      const created = factory().then(
+        async (p) => {
+          if (closed) {
+            await p.close()
+            throw new Error('Pool has been closed')
+          }
+          return p
+        },
+        (err) => {
+          if (poolPromise === created) {
+            poolPromise = undefined
+          }
+          throw err
+        },
+      )
+      poolPromise = created
+    }
+    return poolPromise
+  }
+
+  return {
+    async connect() {
+      const p = await getPool()
+      return p.connect()
+    },
+    async query(sql, params) {
+      const p = await getPool()
+      return p.query(sql, params)
+    },
+    close() {
+      if (closePromise) {
+        return closePromise
+      }
+      closed = true
+      const pending = poolPromise
+      poolPromise = undefined
+      closePromise = (async () => {
+        if (!pending) {
+          return
+        }
+        try {
+          const p = await pending
+          await p.close()
+        } catch {
+          // Initialization failed or closed during init; nothing left to close.
+        }
+      })()
+      return closePromise
+    },
+  }
+}
+
 export function createPoolConnection(
-  odbcPool: OdbcPoolLike,
+  odbcPool: OdbcPoolLike | (() => Promise<OdbcPoolLike>),
   logger: Logger,
 ): Connection {
-  const executor = createPoolExecutor(odbcPool)
+  const resolvedPool =
+    typeof odbcPool === 'function' ? createLazyPool(odbcPool) : odbcPool
+  const executor = createPoolExecutor(resolvedPool)
   const base = createBaseConnection(executor, logger)
   return {
     ...base,
+    ...createMetadataMethods(executor, logger),
     ...createProgramAndIfsMethods(executor, logger),
     async transaction<T>(fn: TransactionFn<T>): Promise<T> {
-      const conn = await odbcPool.connect()
+      const conn = await resolvedPool.connect()
       try {
         return await runTransaction(conn, logger, fn)
       } finally {
@@ -132,7 +219,7 @@ export function createPoolConnection(
       }
     },
     close() {
-      return odbcPool.close()
+      return resolvedPool.close()
     },
   }
 }

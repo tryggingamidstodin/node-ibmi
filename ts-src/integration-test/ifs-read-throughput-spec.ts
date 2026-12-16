@@ -22,8 +22,8 @@ function makeFile(size: number): Buffer {
 describe('ifs read throughput', { skip: !hasCredentials }, () => {
   let db: Connection
 
-  before(async () => {
-    db = await createTestPool()
+  before(() => {
+    db = createTestPool()
   })
 
   after(async () => {

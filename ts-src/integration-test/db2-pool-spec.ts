@@ -14,8 +14,8 @@ describe('db2 pool', { skip: !hasCredentials }, () => {
   let connection: Connection
   let idList: number[]
 
-  before(async () => {
-    connection = await createTestPool()
+  before(() => {
+    connection = createTestPool()
   })
 
   after(async () => {
@@ -31,8 +31,12 @@ describe('db2 pool', { skip: !hasCredentials }, () => {
     idList = await connection.insertList('tsttbl', 'testtblid', records)
   })
 
+  it('should not be in memory', () => {
+    assert.equal(connection.isInMemory(), false)
+  })
+
   it('should not return same instance in pool', async () => {
-    const other = await createTestPool()
+    const other = createTestPool()
     try {
       assert.notEqual(connection, other)
     } finally {
@@ -44,18 +48,23 @@ describe('db2 pool', { skip: !hasCredentials }, () => {
     'should fail when configured with invalid host',
     { timeout: 20000 },
     async () => {
-      await assert.rejects(
-        () =>
-          pool({
-            host: 'nohost',
-            user: process.env.AS400_USERNAME,
-            password: process.env.AS400_PASSWORD,
-          }),
-        (err: unknown) => {
-          assert.ok(err instanceof Error)
-          return true
-        },
-      )
+      const badPool = pool({
+        host: 'nohost',
+        user: process.env.AS400_USERNAME,
+        password: process.env.AS400_PASSWORD,
+      })
+      try {
+        await assert.rejects(
+          () => badPool.query('select 1 from sysibm.sysdummy1'),
+          (err: unknown) => {
+            assert.ok(isOops(err))
+            assert.equal(err.category, 'OperationalError')
+            return true
+          },
+        )
+      } finally {
+        await badPool.close()
+      }
     },
   )
 

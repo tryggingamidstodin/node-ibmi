@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { buffer } from 'node:stream/consumers'
 import { after, before, describe, it } from 'node:test'
 import { Connection } from '../index.js'
-import { createTestPool, hasCredentials } from './db.js'
+import { createTestConnection, createTestPool, hasCredentials } from './db.js'
 
 // Each iteration opens a connection/cursor to the IBM i, and
 // `npm run integration-test` applies --test-timeout=20000 to the whole file,
@@ -17,8 +17,8 @@ function closed(stream: NodeJS.EventEmitter) {
 describe('stream cleanup', { skip: !hasCredentials }, () => {
   let db: Connection
 
-  before(async () => {
-    db = await createTestPool()
+  before(() => {
+    db = createTestPool()
   })
 
   after(async () => {
@@ -39,6 +39,49 @@ describe('stream cleanup', { skip: !hasCredentials }, () => {
         }
         const res = await db.query('select * from sysibm.sysdummy1')
         assert.equal(res.length, 1)
+      },
+    )
+  })
+
+  describe('getTablesAsStream', () => {
+    it(
+      'does not kill a direct connect() connection when the stream is consumed',
+      { timeout: 30000 },
+      async () => {
+        const directDb = await createTestConnection()
+        try {
+          const tables: unknown[] = []
+          for await (const table of directDb.getTablesAsStream({
+            schema: 'QSYS2',
+            table: 'SYSTABLE%',
+          })) {
+            tables.push(table)
+          }
+          assert.ok(tables.length > 0)
+          const res = await directDb.query('select * from sysibm.sysdummy1')
+          assert.strictEqual(res.length, 1)
+        } finally {
+          await directDb.close()
+        }
+      },
+    )
+
+    it(
+      'releases the pooled connection when destroyed early',
+      { timeout: 60000 },
+      async () => {
+        for (let i = 0; i < ITERATIONS; i++) {
+          const stream = db.getTablesAsStream({
+            schema: 'QSYS2',
+            table: 'SYS%',
+          })
+          const done = closed(stream)
+          await once(stream, 'data')
+          stream.destroy()
+          await done
+        }
+        const res = await db.query('select * from sysibm.sysdummy1')
+        assert.strictEqual(res.length, 1)
       },
     )
   })

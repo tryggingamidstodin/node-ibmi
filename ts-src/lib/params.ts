@@ -55,12 +55,22 @@ export function normalizeParams(params?: Param[]): OdbcParam[] {
 }
 
 export function trimRowStrings<T>(row: T, trim: boolean): T {
-  if (!trim || !row || typeof row !== 'object') {
+  if (!row || typeof row !== 'object') {
+    return row
+  }
+  const entries = Object.entries(row as Record<string, unknown>)
+  if (!trim && !entries.some(([, value]) => value instanceof ArrayBuffer)) {
     return row
   }
   const result: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(row as Record<string, unknown>)) {
-    result[key] = typeof value === 'string' ? value.trimEnd() : value
+  for (const [key, value] of entries) {
+    if (trim && typeof value === 'string') {
+      result[key] = value.trimEnd()
+    } else if (value instanceof ArrayBuffer) {
+      result[key] = Buffer.from(value)
+    } else {
+      result[key] = value
+    }
   }
   return result as T
 }

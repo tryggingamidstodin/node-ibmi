@@ -67,7 +67,7 @@ npm install
 ```ts
 import { pool, connect } from 'node-ibmi'
 
-const db = await pool({
+const db = pool({
   host: process.env.AS400_HOST,
   user: process.env.AS400_USERNAME,
   password: process.env.AS400_PASSWORD,
@@ -86,6 +86,27 @@ await db.transaction(async (tx) => {
 
 await db.close()
 ```
+
+## Data Types & Differences from `node-jt400`
+
+Because `node-ibmi` talks to DB2 over `odbc` rather than JDBC's `ResultSet.getString()`, some column return types are native JavaScript / Node.js values instead of strings:
+
+| DB2 SQL Type | `node-jt400` return type | `node-ibmi` return type | Notes |
+| --- | --- | --- | --- |
+| `BLOB` / `BINARY` / `VARBINARY` | Base64 `string` | `Buffer` | `node-ibmi` converts `node-odbc`'s `ArrayBuffer` into a Node.js `Buffer` (matching the in-memory SQLite connection). Parameters accept `Buffer`, `{ type: 'BLOB', value: Buffer }`, or `{ type: 'BLOB', value: base64String }`. |
+| `DECIMAL` / `NUMERIC` / `REAL` / `FLOAT` / `DOUBLE` | `string` | `number` | `node-odbc` parses `DECIMAL`/`NUMERIC` to JS `number` (IEEE 754 double, ~15–17 significant digits). For columns needing exact precision beyond `Number.MAX_SAFE_INTEGER`, cast to `VARCHAR` in SQL (e.g. `CAST(col AS VARCHAR(40))`). |
+| `INTEGER` / `SMALLINT` | `string` | `number` | Returned as native JS `number`. |
+| `BIGINT` | `string` | `bigint` | Returned as JS `bigint` (note `JSON.stringify` does not serialize `bigint` by default). `bigint` parameters are sent as strings. |
+| `DATE` | `string` (`YYYY-MM-DD`) | `string` (`YYYY-MM-DD`) | Identical ISO date string format. |
+| `TIMESTAMP` | `string` (`YYYY-MM-DD HH:mm:ss.ffffff`) | `string` (`YYYY-MM-DD HH:mm:ss.ffffff`) | Identical timestamp string format. |
+| `CHAR` / `VARCHAR` / `CLOB` | `string` | `string` | With default `trim: true`, `node-ibmi` trims trailing whitespace only (`trimEnd()`) to strip fixed-width `CHAR` padding while preserving leading spaces; `node-jt400` trimmed both ends (`String.trim()`). |
+
+### `Date` Parameter Handling
+
+Matching `node-jt400`, JavaScript `Date` parameters are formatted in **UTC** as `YYYY-MM-DD HH:mm:ss.sss` (`date.toISOString().replace('T', ' ').replace('Z', '')`).
+
+- Because formatting uses UTC, local-time constructors like `new Date(2014, 0, 15)` will shift by the host's UTC offset when running outside UTC (e.g. `'2014-01-14 23:00:00.000'` in UTC+1). Prefer `new Date(Date.UTC(2014, 0, 15))` or ISO strings with an explicit timezone when passing `Date` objects to `TIMESTAMP` columns.
+- For `DATE` columns, pass ISO date strings (`'YYYY-MM-DD'`) directly, since ODBC `DATE` parameters may reject full timestamp strings that JT400 JDBC accepted.
 
 ## Scripts
 

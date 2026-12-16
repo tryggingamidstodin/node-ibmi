@@ -21,7 +21,7 @@ describe('DataQ integration', { skip: !hasCredentials }, () => {
     db.query('CALL QSYS2.QCMDEXC(?)', [command])
 
   before(async () => {
-    db = await createTestPool()
+    db = createTestPool()
     const rows = await db.query<{ LIB: string }>(
       `SELECT SCHEMA_NAME AS LIB FROM QSYS2.LIBRARY_LIST_INFO
        WHERE TYPE = 'CURRENT'`,

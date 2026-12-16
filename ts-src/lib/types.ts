@@ -42,6 +42,15 @@ export interface WriteStreamOptions {
   bufferSize?: number
 }
 
+export interface StatementStreamOptions {
+  /** Number of rows fetched/buffered per chunk. Alias for fetchSize. Defaults to 100. */
+  bufferSize?: number
+  /** Number of rows fetched per cursor call. Defaults to 100. */
+  fetchSize?: number
+  /** Trim trailing whitespace from string values. Defaults to true. */
+  trim?: boolean
+}
+
 export interface ColumnMetadata {
   name: string
   dataType: number
@@ -50,12 +59,54 @@ export interface ColumnMetadata {
   nullable: boolean
 }
 
+export interface Metadata {
+  name: string
+  typeName: string
+  precision: number
+  scale: number
+  remarks?: string
+}
+
+export interface GetTablesParams {
+  catalog?: string
+  schema?: string
+  table?: string
+}
+
+export interface TableMetadata {
+  schema: string
+  table: string
+  remarks: string
+}
+
+export interface GetColumnsParams {
+  catalog?: string
+  schema?: string
+  table?: string
+  columns?: string
+}
+
+export interface GetPrimaryKeysParams {
+  catalog?: string
+  schema?: string
+  table?: string
+}
+
+export interface PrimaryKeyMetadata {
+  name: string
+}
+
+export type Close = () => Promise<void>
+
 export interface Statement {
-  metadata: () => ColumnMetadata[]
-  asArray: <T = Record<string, unknown>>() => Promise<T[]>
-  asIterable: <T = Record<string, unknown>>() => AsyncIterable<T>
-  asStream: (options?: ReadStreamOptions) => Readable
-  close: () => Promise<void>
+  isQuery: () => boolean
+  metadata: () => Promise<Metadata[]>
+  asArray: () => Promise<unknown[][]>
+  asIterable: () => AsyncIterable<unknown[]>
+  asStream: (options?: StatementStreamOptions) => Readable
+  asObjectStream: (options?: StatementStreamOptions) => Promise<Readable>
+  updated: () => Promise<number>
+  close: Close
 }
 
 export type CommitMode =
@@ -102,42 +153,67 @@ export interface IbmiOptions {
   logger?: Logger
 }
 
+export type JT400Options = IbmiOptions
+
 export interface OdbcErrorDetail {
   state: string
   code: number
   message: string
 }
 
+export type Execute = (
+  sql: string,
+  params?: Param[],
+  options?: StatementStreamOptions,
+) => Promise<Statement>
+
+export type Query = <T = Record<string, unknown>>(
+  sql: string,
+  params?: Param[],
+  options?: QueryOptions,
+) => Promise<T[]>
+
+export type Update = (sql: string, params?: Param[]) => Promise<number>
+
+export type CreateReadStream = (
+  sql: string,
+  params?: Param[],
+  options?: ReadStreamOptions,
+) => Readable
+
+export type InsertAndGetId = (sql: string, params?: Param[]) => Promise<number>
+
+export type CreateWriteStream = (
+  sql: string,
+  options?: WriteStreamOptions,
+) => Writable
+
+export type BatchUpdate = (
+  sql: string,
+  paramsList: Param[][],
+) => Promise<number[]>
+
+export type InsertList = <T extends { [K in keyof T]: Param }>(
+  tableName: string,
+  idColumn: string,
+  rows: T[],
+) => Promise<number[]>
+
 export interface BaseConnection {
-  query: <T = Record<string, unknown>>(
-    sql: string,
-    params?: Param[],
-    options?: QueryOptions,
-  ) => Promise<T[]>
-  update: (sql: string, params?: Param[]) => Promise<number>
-  batchUpdate: (sql: string, paramsList: Param[][]) => Promise<number[]>
-  insertAndGetId: (sql: string, params?: Param[]) => Promise<number>
-  insertList: <T extends { [K in keyof T]: Param }>(
-    tableName: string,
-    idColumn: string,
-    rows: T[],
-  ) => Promise<number[]>
-  execute: (
-    sql: string,
-    params?: Param[],
-    options?: ReadStreamOptions,
-  ) => Promise<Statement>
-  createReadStream: (
-    sql: string,
-    params?: Param[],
-    options?: ReadStreamOptions,
-  ) => Readable
-  createWriteStream: (sql: string, options?: WriteStreamOptions) => Writable
+  query: Query
+  update: Update
+  batchUpdate: BatchUpdate
+  insertAndGetId: InsertAndGetId
+  insertList: InsertList
+  execute: Execute
+  createReadStream: CreateReadStream
+  createWriteStream: CreateWriteStream
   callProcedure: <T = Record<string, unknown>>(
     schema: string | null,
     procedure: string,
     params?: Param[],
   ) => Promise<T[]>
+  isInMemory: () => boolean
 }
 
 export interface PgmParamType1 {
@@ -256,9 +332,60 @@ export interface KeyedDataQ {
   read(params: DataQReadOptions | string): Promise<string | KeyedDataQResponse>
 }
 
-export type TransactionFn<T> = (transaction: BaseConnection) => Promise<T>
+export interface MessageFileHandlerOptions {
+  /** Message File Location, e.g. /QSYS.LIB/YOURLIBRARY.LIB/YOURMSGFILE.MSGF */
+  path: string
+}
+
+export interface MessageFileReadOptions {
+  /** Message ID, e.g. CPF2105 */
+  messageId: string
+}
+
+export interface AS400Message {
+  getText: () => Promise<string>
+}
+
+export interface MessageFileHandler {
+  read: (params: MessageFileReadOptions) => Promise<AS400Message>
+}
+
+export interface JustNameMessageQ {
+  name: string
+  library?: string
+}
+
+export interface JustPathMessageQ {
+  /** Message queue location, e.g. /QSYS.LIB/YOURLIBRARY.LIB/YOURMSGQ.MSGQ */
+  path: string
+}
+
+export type MessageQOptions = JustNameMessageQ | JustPathMessageQ
+
+export interface MessageQReadOptions {
+  /**
+   * Seconds to wait for a message. Defaults to 0, which does not wait.
+   * -1 waits until a message arrives.
+   */
+  wait?: number
+}
+
+export interface MessageQ {
+  sendInformational: (messageText: string) => Promise<void>
+  read: (params?: MessageQReadOptions) => Promise<string | null>
+}
+
+export type TransactionFn<T = unknown> = (
+  transaction: BaseConnection,
+) => Promise<T>
+export type TransactionFun<T = unknown> = TransactionFn<T>
 
 export interface Connection extends BaseConnection {
+  getTablesAsStream: (params?: GetTablesParams) => Readable
+  getColumns: (params?: GetColumnsParams) => Promise<Metadata[]>
+  getPrimaryKeys: (
+    params?: GetPrimaryKeysParams,
+  ) => Promise<PrimaryKeyMetadata[]>
   transaction: <T>(fn: TransactionFn<T>) => Promise<T>
   defineProgram: <
     TParams = Record<string, unknown>,
@@ -273,6 +400,10 @@ export interface Connection extends BaseConnection {
   ) => ProgramRunner<TParams, TResult>
   createDataQ: (options: DataQOptions | DataQPathOptions) => DataQ
   createKeyedDataQ: (options: DataQOptions | DataQPathOptions) => KeyedDataQ
+  openMessageFile: (
+    params: MessageFileHandlerOptions,
+  ) => Promise<MessageFileHandler>
+  openMessageQ: (params: MessageQOptions) => Promise<MessageQ>
   ifs: () => Ifs
-  close: () => Promise<void>
+  close: Close
 }
