@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { Db2OdbcError } from '../index.js'
+import { isOops } from 'oops-error'
 import { createTestConnection, hasCredentials } from './db.js'
 
 describe('connect', { skip: !hasCredentials }, () => {
@@ -21,7 +21,7 @@ describe('connect', { skip: !hasCredentials }, () => {
     await assert.rejects(
       () => db.update('delete from tsttbl'),
       (err: unknown) => {
-        assert.ok(err instanceof Db2OdbcError)
+        assert.ok(isOops(err))
         return true
       },
     )

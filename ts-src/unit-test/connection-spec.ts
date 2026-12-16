@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { isOops } from 'oops-error'
 import {
   createConnection,
   createPoolConnection,
-  Db2OdbcError,
   OdbcConnectionLike,
   OdbcCursorLike,
   OdbcPoolLike,
@@ -169,7 +169,7 @@ describe('Connection & Pool', () => {
     assert.deepEqual(untrimmed, [{ ID: 1, NAME: 'Alice   ' }])
   })
 
-  it('wraps ODBC errors in Db2OdbcError with sql, params, and odbcErrors', async () => {
+  it('wraps ODBC errors in oops-error with sql, params, and sqlError', async () => {
     const odbcErr = Object.assign(new Error('ODBC failure'), {
       odbcErrors: [
         {
@@ -189,12 +189,14 @@ describe('Connection & Pool', () => {
     await assert.rejects(
       () => db.query('SELECT * FROM USERS WHERE ID = ?', [42]),
       (err: unknown) => {
-        assert.ok(err instanceof Db2OdbcError)
-        assert.equal(err.sql, 'SELECT * FROM USERS WHERE ID = ?')
-        assert.deepEqual(err.params, [42])
-        assert.equal(err.odbcErrors.length, 1)
-        assert.equal(err.odbcErrors[0].state, '42S02')
-        assert.equal(err.odbcErrors[0].code, -204)
+        assert.ok(isOops(err))
+        assert.equal(err.category, 'ProgrammerError')
+        assert.equal(err.context?.sql, 'SELECT * FROM USERS WHERE ID = ?')
+        assert.deepEqual(err.context?.params, [42])
+        assert.deepEqual(err.context?.sqlError, {
+          sqlState: '42S02',
+          errorCode: -204,
+        })
         assert.match(err.message, /42S02/)
         return true
       },
@@ -432,7 +434,7 @@ describe('Connection & Pool', () => {
     assert.equal(state.queries.length, 0)
   })
 
-  it('wraps batchUpdate errors in Db2OdbcError and closes statement', async () => {
+  it('wraps batchUpdate errors in oops-error and closes statement', async () => {
     let stmtClosed = 0
     const { conn } = createMockOdbcConnection({
       async createStatement() {
@@ -455,10 +457,10 @@ describe('Connection & Pool', () => {
     await assert.rejects(
       () => db.batchUpdate(sql, params),
       (err: unknown) => {
-        assert.ok(err instanceof Db2OdbcError)
+        assert.ok(isOops(err))
         assert.equal(err.message, 'data exception: invalid datetime format')
-        assert.equal(err.sql, sql)
-        assert.deepEqual(err.params, params)
+        assert.equal(err.context?.sql, sql)
+        assert.deepEqual(err.context?.params, params)
         return true
       },
     )
@@ -514,8 +516,8 @@ describe('Connection & Pool', () => {
     await assert.rejects(
       () => db.execute('SELECT * FROM BAD-SQL'),
       (err: unknown) => {
-        assert.ok(err instanceof Db2OdbcError)
-        assert.equal(err.sql, 'SELECT * FROM BAD-SQL')
+        assert.ok(isOops(err))
+        assert.equal(err.context?.sql, 'SELECT * FROM BAD-SQL')
         return true
       },
     )
@@ -524,9 +526,9 @@ describe('Connection & Pool', () => {
     const stream = db.createReadStream('SELECT * FROM BAD-SQL', ['a'])
     stream.resume()
     const [err] = await once(stream, 'error')
-    assert.ok(err instanceof Db2OdbcError)
-    assert.equal(err.sql, 'SELECT * FROM BAD-SQL')
-    assert.deepEqual(err.params, ['a'])
+    assert.ok(isOops(err))
+    assert.equal(err.context?.sql, 'SELECT * FROM BAD-SQL')
+    assert.deepEqual(err.context?.params, ['a'])
     assert.equal(state.closed, 2)
   })
 

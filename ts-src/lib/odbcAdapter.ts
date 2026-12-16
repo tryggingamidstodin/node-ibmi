@@ -46,6 +46,8 @@ export interface OdbcConnectionLike {
     name: string,
     params?: OdbcParam[],
   ) => Promise<OdbcResultLike<T>>
+  cancel?: () => Promise<void>
+  getJobName?: () => string | undefined
   beginTransaction: () => Promise<void>
   commit: () => Promise<void>
   rollback: () => Promise<void>

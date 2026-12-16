@@ -1,7 +1,18 @@
 import { createBaseConnection, OdbcExecutor } from './baseConnection.js'
+import { createDataQ, createKeyedDataQ } from './dataq.js'
+import { createIfs } from './ifs.js'
 import { Logger } from './logger.js'
 import { OdbcConnectionLike, OdbcPoolLike } from './odbcAdapter.js'
-import { Connection, TransactionFn } from './types.js'
+import { createProgramRunner } from './pgm.js'
+import {
+  Connection,
+  DataQOptions,
+  DataQPathOptions,
+  PgmParamType,
+  ProgramDefinitionOptions,
+  ProgramRunner,
+  TransactionFn,
+} from './types.js'
 
 function createDirectExecutor(conn: OdbcConnectionLike): OdbcExecutor {
   return {
@@ -54,16 +65,46 @@ async function runTransaction<T>(
   }
 }
 
+function createProgramAndIfsMethods(executor: OdbcExecutor, logger: Logger) {
+  return {
+    defineProgram<
+      TParams = Record<string, unknown>,
+      TResult = Record<string, unknown>,
+    >(options: ProgramDefinitionOptions): ProgramRunner<TParams, TResult> {
+      return createProgramRunner<TParams, TResult>(executor, logger, options)
+    },
+    pgm<TParams = Record<string, unknown>, TResult = Record<string, unknown>>(
+      programName: string,
+      paramsSchema: PgmParamType[],
+      libraryName?: string,
+    ): ProgramRunner<TParams, TResult> {
+      return createProgramRunner<TParams, TResult>(executor, logger, {
+        programName,
+        paramsSchema,
+        libraryName,
+      })
+    },
+    createDataQ(options: DataQOptions | DataQPathOptions) {
+      return createDataQ(executor, logger, options)
+    },
+    createKeyedDataQ(options: DataQOptions | DataQPathOptions) {
+      return createKeyedDataQ(executor, logger, options)
+    },
+    ifs() {
+      return createIfs(executor, logger)
+    },
+  }
+}
+
 export function createConnection(
   odbcConnection: OdbcConnectionLike,
   logger: Logger,
 ): Connection {
-  const base = createBaseConnection(
-    createDirectExecutor(odbcConnection),
-    logger,
-  )
+  const executor = createDirectExecutor(odbcConnection)
+  const base = createBaseConnection(executor, logger)
   return {
     ...base,
+    ...createProgramAndIfsMethods(executor, logger),
     transaction<T>(fn: TransactionFn<T>): Promise<T> {
       return runTransaction(odbcConnection, logger, fn)
     },
@@ -77,9 +118,11 @@ export function createPoolConnection(
   odbcPool: OdbcPoolLike,
   logger: Logger,
 ): Connection {
-  const base = createBaseConnection(createPoolExecutor(odbcPool), logger)
+  const executor = createPoolExecutor(odbcPool)
+  const base = createBaseConnection(executor, logger)
   return {
     ...base,
+    ...createProgramAndIfsMethods(executor, logger),
     async transaction<T>(fn: TransactionFn<T>): Promise<T> {
       const conn = await odbcPool.connect()
       try {

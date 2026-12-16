@@ -1,9 +1,15 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { OdbcExecutor } from '../lib/baseConnection.js'
+import { createIfs } from '../lib/ifs.js'
 import { Db2ReadStream } from '../lib/readStream.js'
 import { Logger } from '../lib/logger.js'
-import { OdbcCursorLike, OdbcResultLike } from '../lib/odbcAdapter.js'
+import {
+  OdbcConnectionLike,
+  OdbcCursorLike,
+  OdbcResultLike,
+} from '../lib/odbcAdapter.js'
 
 function closeEvent(s: NodeJS.EventEmitter) {
   return new Promise<void>((resolve) => s.once('close', () => resolve()))
@@ -250,5 +256,106 @@ describe('Db2ReadStream cleanup', () => {
     await once(s, 'end')
     assert.equal(warnings.length, 1)
     assert.equal(warnings[0][0].err.message, 'close failed')
+  })
+})
+
+function fakeIfsExecutor(
+  handler: (sql: string, params?: unknown[]) => Promise<unknown[]>,
+) {
+  let active = 0
+  let released = 0
+  const conn: OdbcConnectionLike = {
+    query: async <T = Record<string, unknown>>(
+      sql: string,
+      params?: unknown[],
+    ) => (await handler(sql, params)) as OdbcResultLike<T>,
+    callProcedure: async <T = Record<string, unknown>>() =>
+      [] as unknown as OdbcResultLike<T>,
+    beginTransaction: async () => {},
+    commit: async () => {},
+    rollback: async () => {},
+    close: async () => {},
+  }
+  const executor: OdbcExecutor = {
+    withConnection: async (fn) => {
+      active++
+      try {
+        return await fn(conn)
+      } finally {
+        active--
+        released++
+      }
+    },
+    acquireConnection: async () => ({
+      conn,
+      release: async () => {
+        released++
+      },
+    }),
+  }
+  return {
+    executor,
+    activeCount: () => active,
+    releasedCount: () => released,
+  }
+}
+
+describe('IfsReadStream cleanup', () => {
+  it('closes and releases the connection when destroyed early', async () => {
+    const fake = fakeIfsExecutor(async () => [
+      { LINE: Buffer.alloc(200000, 'a') },
+    ])
+    const { logger } = recordingLogger()
+    const ifs = createIfs(fake.executor, logger)
+    const s = ifs.createReadStream('/tmp/big.bin')
+    s.once('data', () => s.destroy())
+    await once(s, 'close')
+    assert.equal(fake.activeCount(), 0)
+    assert.equal(fake.releasedCount(), 1)
+  })
+
+  it('releases the connection and emits error when read fails', async () => {
+    const fake = fakeIfsExecutor(async () => {
+      throw new Error('read failed')
+    })
+    const { logger } = recordingLogger()
+    const ifs = createIfs(fake.executor, logger)
+    const s = ifs.createReadStream('/tmp/missing.bin')
+    const closed = closeEvent(s)
+    s.resume()
+    const [err] = await once(s, 'error')
+    assert.match(err.message, /read failed/)
+    await closed
+    assert.equal(fake.activeCount(), 0)
+    assert.equal(fake.releasedCount(), 1)
+  })
+})
+
+describe('IfsWriteStream cleanup', () => {
+  it('closes cleanly without leaking connections when destroyed early', async () => {
+    const fake = fakeIfsExecutor(async () => [])
+    const { logger } = recordingLogger()
+    const ifs = createIfs(fake.executor, logger)
+    const ws = ifs.createWriteStream('/tmp/out.bin')
+    ws.destroy()
+    await once(ws, 'close')
+    assert.equal(fake.activeCount(), 0)
+    assert.equal(fake.releasedCount(), 0)
+  })
+
+  it('releases the connection and errors the stream when write fails', async () => {
+    const fake = fakeIfsExecutor(async () => {
+      throw new Error('write failed')
+    })
+    const { logger } = recordingLogger()
+    const ifs = createIfs(fake.executor, logger)
+    const ws = ifs.createWriteStream('/tmp/out.bin')
+    const closed = closeEvent(ws)
+    ws.write(Buffer.alloc(512 * 1024, 'x'))
+    const [err] = await once(ws, 'error')
+    assert.match(err.message, /write failed/)
+    await closed
+    assert.equal(fake.activeCount(), 0)
+    assert.equal(fake.releasedCount(), 1)
   })
 })

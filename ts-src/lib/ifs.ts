@@ -1,0 +1,327 @@
+import { Readable, Writable } from 'node:stream'
+import { isOops } from 'oops-error'
+import { OdbcExecutor } from './baseConnection.js'
+import { handleError, SqlErrorInfo } from './handleError.js'
+import { Logger } from './logger.js'
+import { OdbcResultLike } from './odbcAdapter.js'
+import { Ifs, IfsFileMetadata, IfsWriteStreamOptions } from './types.js'
+
+const READ_CHUNK_SIZE = 65536
+const WRITE_CHUNK_SIZE = 512 * 1024
+
+function normalizePath(filePath: string): string {
+  if (filePath.length > 1 && filePath.endsWith('/')) {
+    return filePath.replace(/\/+$/, '')
+  }
+  return filePath
+}
+
+function escapeClString(value: string): string {
+  return value.replace(/'/g, "''")
+}
+
+function isNotFoundError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err)
+  if (/CPFA0A9|object not found|no such path|not found/i.test(msg)) {
+    return true
+  }
+  if (isOops(err)) {
+    const sqlError = err.context?.sqlError as SqlErrorInfo | undefined
+    if (sqlError?.sqlState === '42704') {
+      return true
+    }
+    if (
+      sqlError?.chained?.some(
+        (e) =>
+          e.sqlState === '42704' ||
+          (e.message &&
+            /CPFA0A9|object not found|no such path|not found/i.test(e.message)),
+      )
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function toBuffer(value: unknown): Buffer {
+  if (value === null || value === undefined) {
+    return Buffer.alloc(0)
+  }
+  if (Buffer.isBuffer(value)) {
+    return value
+  }
+  if (value instanceof Uint8Array) {
+    return Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+  }
+  if (value instanceof ArrayBuffer) {
+    return Buffer.from(value)
+  }
+  if (typeof value === 'string') {
+    return Buffer.from(value, 'utf8')
+  }
+  return Buffer.from(String(value), 'utf8')
+}
+
+export function createIfs(executor: OdbcExecutor, logger: Logger): Ifs {
+  async function runQuery<T = Record<string, unknown>>(
+    sql: string,
+    params: (string | number | Buffer | null)[],
+  ): Promise<T[]> {
+    try {
+      const result = await executor.withConnection(
+        (conn) => conn.query<T>(sql, params) as Promise<OdbcResultLike<T>>,
+      )
+      return Array.from(result)
+    } catch (err) {
+      return handleError({ sql, params })(err)
+    }
+  }
+
+  async function writeBinaryChunk(
+    filePath: string,
+    chunk: Buffer,
+    overwrite: 'REPLACE' | 'APPEND',
+    ccsid?: number,
+  ): Promise<void> {
+    const hasCcsid = ccsid !== undefined
+    const sql = hasCcsid
+      ? "CALL QSYS2.IFS_WRITE_BINARY(PATH_NAME => ?, LINE => ?, OVERWRITE => ?, END_OF_LINE => 'NONE', FILE_CCSID => ?)"
+      : "CALL QSYS2.IFS_WRITE_BINARY(PATH_NAME => ?, LINE => ?, OVERWRITE => ?, END_OF_LINE => 'NONE')"
+    const params: (string | number | Buffer | null)[] = hasCcsid
+      ? [filePath, chunk, overwrite, ccsid]
+      : [filePath, chunk, overwrite]
+    await runQuery(sql, params)
+  }
+
+  const ifs: Ifs = {
+    createReadStream(fileName: string | Promise<string>): Readable {
+      let dataPromise: Promise<Buffer> | null = null
+      let buffer: Buffer | null = null
+      let offset = 0
+
+      return new Readable({
+        read() {
+          const pushChunks = () => {
+            if (!buffer) {
+              return
+            }
+            while (offset < buffer.length) {
+              const end = Math.min(offset + READ_CHUNK_SIZE, buffer.length)
+              const slice = buffer.subarray(offset, end)
+              offset = end
+              if (!this.push(slice)) {
+                return
+              }
+            }
+            this.push(null)
+          }
+
+          if (buffer !== null) {
+            pushChunks()
+            return
+          }
+
+          if (!dataPromise) {
+            dataPromise = Promise.resolve(fileName).then(async (resolved) => {
+              const normalized = normalizePath(resolved)
+              logger.debug(
+                { path: normalized, state: 'starting' },
+                'Reading IFS file via QSYS2.IFS_READ_BINARY',
+              )
+              const sql =
+                "SELECT LINE FROM TABLE(QSYS2.IFS_READ_BINARY(PATH_NAME => ?, END_OF_LINE => 'NONE'))"
+              const rows = await runQuery<{ LINE?: unknown; line?: unknown }>(
+                sql,
+                [normalized],
+              )
+              const parts = rows.map((row) => toBuffer(row.LINE ?? row.line))
+              return parts.length === 1 ? parts[0] : Buffer.concat(parts)
+            })
+          }
+
+          dataPromise.then(
+            (buf) => {
+              buffer = buf
+              pushChunks()
+            },
+            (err) => {
+              this.destroy(err instanceof Error ? err : new Error(String(err)))
+            },
+          )
+        },
+      })
+    },
+
+    createWriteStream(
+      fileName: string | Promise<string>,
+      options: IfsWriteStreamOptions = { append: false },
+    ): Writable {
+      const append = options.append ?? false
+      const ccsid = options.ccsid
+      const resolvedPathPromise = Promise.resolve(fileName).then(normalizePath)
+      const pending: Buffer[] = []
+      let pendingBytes = 0
+      let hasWritten = false
+
+      const flush = async (allowEmpty: boolean): Promise<void> => {
+        if (pendingBytes === 0 && !allowEmpty) {
+          return
+        }
+        const filePath = await resolvedPathPromise
+        const chunk =
+          pending.length === 0
+            ? Buffer.alloc(0)
+            : pending.length === 1
+              ? pending[0]
+              : Buffer.concat(pending)
+        pending.length = 0
+        pendingBytes = 0
+
+        const overwrite: 'REPLACE' | 'APPEND' =
+          !hasWritten && !append ? 'REPLACE' : 'APPEND'
+        hasWritten = true
+
+        logger.debug(
+          { path: filePath, bytes: chunk.length, overwrite },
+          'Writing IFS chunk via QSYS2.IFS_WRITE_BINARY',
+        )
+        await writeBinaryChunk(filePath, chunk, overwrite, ccsid)
+      }
+
+      return new Writable({
+        write(chunk, encoding, callback) {
+          const buf = Buffer.isBuffer(chunk)
+            ? chunk
+            : Buffer.from(String(chunk), encoding)
+          if (buf.length > 0) {
+            pending.push(buf)
+            pendingBytes += buf.length
+          }
+          if (pendingBytes >= WRITE_CHUNK_SIZE) {
+            flush(false).then(
+              () => callback(),
+              (err) =>
+                callback(err instanceof Error ? err : new Error(String(err))),
+            )
+          } else {
+            callback()
+          }
+        },
+        final(callback) {
+          flush(!hasWritten).then(
+            () => callback(),
+            (err) =>
+              callback(err instanceof Error ? err : new Error(String(err))),
+          )
+        },
+      })
+    },
+
+    async fileMetadata(fileName: string): Promise<IfsFileMetadata> {
+      const normalized = normalizePath(fileName)
+      const sql =
+        "SELECT OBJECT_TYPE, DATA_SIZE FROM TABLE(QSYS2.IFS_OBJECT_STATISTICS(START_PATH_NAME => ?, SUBTREE_DIRECTORIES => 'NO')) WHERE PATH_NAME = ?"
+      try {
+        const rows = await runQuery<{
+          OBJECT_TYPE?: string
+          DATA_SIZE?: number | string | bigint
+        }>(sql, [normalized, normalized])
+        if (rows.length === 0) {
+          return { exists: false, length: 0 }
+        }
+        return {
+          exists: true,
+          length: Number(rows[0].DATA_SIZE ?? 0),
+        }
+      } catch (err) {
+        if (isNotFoundError(err)) {
+          return { exists: false, length: 0 }
+        }
+        throw err
+      }
+    },
+
+    async listFiles(folderName: string): Promise<string[]> {
+      const normalized = normalizePath(folderName)
+      const sql =
+        "SELECT PATH_NAME, OBJECT_TYPE FROM TABLE(QSYS2.IFS_OBJECT_STATISTICS(START_PATH_NAME => ?, SUBTREE_DIRECTORIES => 'NO'))"
+      try {
+        const rows = await runQuery<{
+          PATH_NAME?: string
+          OBJECT_TYPE?: string
+        }>(sql, [normalized])
+        if (rows.length === 0) {
+          return []
+        }
+        const rootRow = rows.find(
+          (r) =>
+            normalizePath(String(r.PATH_NAME ?? '').trimEnd()) === normalized,
+        )
+        if (rootRow && String(rootRow.OBJECT_TYPE ?? '').trim() !== '*DIR') {
+          return []
+        }
+
+        const files: string[] = []
+        for (const row of rows) {
+          const entryPath = normalizePath(String(row.PATH_NAME ?? '').trimEnd())
+          if (!entryPath || entryPath === normalized) {
+            continue
+          }
+          const idx = entryPath.lastIndexOf('/')
+          const base = idx === -1 ? entryPath : entryPath.slice(idx + 1)
+          if (base) {
+            files.push(base)
+          }
+        }
+        return files
+      } catch (err) {
+        if (isNotFoundError(err)) {
+          return []
+        }
+        throw err
+      }
+    },
+
+    async deleteFile(fileName: string): Promise<boolean> {
+      const normalized = normalizePath(fileName)
+      const sql =
+        'SELECT QSYS2.IFS_UNLINK(PATH_NAME => ?) AS RESULT FROM SYSIBM.SYSDUMMY1'
+      try {
+        const rows = await runQuery<{ RESULT?: number | string }>(sql, [
+          normalized,
+        ])
+        if (rows.length === 0) {
+          return false
+        }
+        return Number(rows[0].RESULT) === 0
+      } catch (err) {
+        if (isNotFoundError(err)) {
+          return false
+        }
+        throw err
+      }
+    },
+
+    async moveFile(fileName: string, newFileName: string): Promise<boolean> {
+      const src = normalizePath(fileName)
+      const dst = normalizePath(newFileName)
+      const meta = await ifs.fileMetadata(src)
+      if (!meta.exists) {
+        return false
+      }
+      const cmd = `MOV OBJ('${escapeClString(src)}') TOOBJ('${escapeClString(dst)}')`
+      try {
+        await runQuery('CALL QSYS2.QCMDEXC(?)', [cmd])
+        return true
+      } catch (err) {
+        if (isNotFoundError(err)) {
+          return false
+        }
+        throw err
+      }
+    },
+  }
+
+  return ifs
+}

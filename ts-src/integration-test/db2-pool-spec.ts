@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs'
 import { after, before, beforeEach, describe, it } from 'node:test'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Connection, Db2OdbcError, pool, QueryOptions } from '../index.js'
+import { isOops } from 'oops-error'
+import { Connection, pool, QueryOptions } from '../index.js'
 import { createTestPool, hasCredentials } from './db.js'
 
 const currentDir = dirname(fileURLToPath(import.meta.url))
@@ -170,60 +171,64 @@ describe('db2 pool', { skip: !hasCredentials }, () => {
     assert.ok(res[0].BLOB)
   })
 
-  it('should fail query with Db2OdbcError', async () => {
+  it('should fail query with oops-error', async () => {
     const sql = 'select * from tsttbl where baz=?'
     const params = [123.23, 'a']
 
     await assert.rejects(
       () => connection.query(sql, params),
       (error: unknown) => {
-        assert.ok(error instanceof Db2OdbcError)
-        assert.equal(error.sql, sql)
-        assert.deepEqual(error.params, params)
+        assert.ok(isOops(error))
+        assert.equal(error.context?.sql, sql)
+        assert.deepEqual(error.context?.params, params)
+        assert.equal(error.category, 'ProgrammerError')
         return true
       },
     )
   })
 
-  it('should fail insertAndGetId with Db2OdbcError', async () => {
+  it('should fail insertAndGetId with oops-error', async () => {
     const sql = 'insert into table testtable (foo) values (?)'
     const params = [123.23, 'a']
 
     await assert.rejects(
       () => connection.insertAndGetId(sql, params),
       (error: unknown) => {
-        assert.ok(error instanceof Db2OdbcError)
-        assert.equal(error.sql, sql)
-        assert.deepEqual(error.params, params)
+        assert.ok(isOops(error))
+        assert.equal(error.context?.sql, sql)
+        assert.deepEqual(error.context?.params, params)
+        assert.equal(error.category, 'ProgrammerError')
         return true
       },
     )
   })
 
-  it('should fail execute with Db2OdbcError', async () => {
+  it('should fail execute with oops-error', async () => {
     const sql = 'select * from tsttbl-invalidtoken'
 
     await assert.rejects(
       () => connection.execute(sql),
       (error: unknown) => {
-        assert.ok(error instanceof Db2OdbcError)
-        assert.equal(error.sql, sql)
-        assert.deepEqual(error.params, [])
+        assert.ok(isOops(error))
+        assert.equal(error.context?.sql, sql)
+        assert.deepEqual(error.context?.params, [])
+        assert.equal(error.category, 'ProgrammerError')
         return true
       },
     )
   })
 
-  it('should fail update with Db2OdbcError', async () => {
+  it('should fail update with oops-error', async () => {
     const sql = 'update tsttbl set foo=? where testtblid=?'
     const params = ['bar', 0, 'toomanyparams']
 
     await assert.rejects(
       () => connection.update(sql, params),
       (error: unknown) => {
-        assert.ok(error instanceof Db2OdbcError)
-        assert.equal(error.sql, sql)
-        assert.deepEqual(error.params, params)
+        assert.ok(isOops(error))
+        assert.equal(error.context?.sql, sql)
+        assert.deepEqual(error.context?.params, params)
+        assert.equal(error.category, 'ProgrammerError')
         return true
       },
     )

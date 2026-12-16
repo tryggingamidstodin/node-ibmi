@@ -13,6 +13,7 @@ interface FakeConn extends OdbcConnectionLike {
   dead: boolean
   closeThrows: boolean
   closeCount: number
+  cancelCount: number
 }
 
 function makeResult<T>(rows: T[]): OdbcResultLike<T> {
@@ -37,6 +38,7 @@ function createFakeDriver() {
         dead: false,
         closeThrows: false,
         closeCount: 0,
+        cancelCount: 0,
         async query(sql) {
           if (conn.dead) {
             throw Object.assign(new Error('Communication link failure'), {
@@ -50,12 +52,15 @@ function createFakeDriver() {
             })
           }
           if (sql.includes('SYSDUMMY1')) {
-            return makeResult([{ 1: 1 }]) as any
+            return makeResult([{ JOB: `10000${id}/QUSER/QZDASOINIT` }]) as any
           }
           return makeResult([{ CONN_ID: id }]) as any
         },
         async callProcedure() {
           return makeResult([]) as any
+        },
+        async cancel() {
+          conn.cancelCount++
         },
         async beginTransaction() {},
         async commit() {},
@@ -231,6 +236,28 @@ describe('createOdbcPool', () => {
     const c2 = await odbcPool.connect()
     assert.equal(created.length, 2)
     await c2.close()
+    await odbcPool.close()
+  })
+
+  it('forwards cancel() to the underlying connection until released', async () => {
+    const { driver, created } = createFakeDriver()
+    const odbcPool = await createOdbcPool(
+      driver,
+      { connectionString: 'DSN=TEST' },
+      logger,
+    )
+
+    const conn = await odbcPool.connect()
+    assert.equal(typeof conn.cancel, 'function')
+    assert.equal(conn.getJobName?.(), '100001/QUSER/QZDASOINIT')
+    await conn.cancel!()
+    assert.equal(created[0].cancelCount, 1)
+
+    await conn.close()
+    assert.equal(conn.getJobName?.(), undefined)
+    await conn.cancel!()
+    assert.equal(created[0].cancelCount, 1)
+
     await odbcPool.close()
   })
 

@@ -1,7 +1,7 @@
 {
-  "name": "node-db2-odbc",
+  "name": "node-ibmi",
   "version": "0.1.0",
-  "description": "IBM i / DB2 ODBC client for Node.js (no Java required)",
+  "description": "IBM i client for Node.js over ODBC (no Java required)",
   "keywords": [
     "typescript",
     "javascript",
@@ -38,7 +38,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "odbc": "^2.4.9"
+    "odbc": "^2.4.9",
+    "oops-error": "^3.4.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

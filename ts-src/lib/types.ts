@@ -98,7 +98,7 @@ export interface PoolConfig extends ConnectionConfig {
   reuseConnections?: boolean
 }
 
-export interface Db2OdbcOptions {
+export interface IbmiOptions {
   logger?: Logger
 }
 
@@ -140,9 +140,139 @@ export interface BaseConnection {
   ) => Promise<T[]>
 }
 
+export interface PgmParamType1 {
+  name: string
+  size: number
+  type?: string
+  decimals?: number
+}
+
+export interface PgmParamType2 {
+  name: string
+  precision: number
+  typeName?: string
+  scale?: number
+}
+
+export interface PgmParamStructType {
+  [key: string]: PgmParamType[]
+}
+
+export type PgmParamType = PgmParamType1 | PgmParamType2 | PgmParamStructType
+
+export interface ProgramDefinitionOptions {
+  programName: string
+  paramsSchema: PgmParamType[]
+  libraryName?: string
+  ccsid?: number
+  /** XMLSERVICE library name. Defaults to 'QXMLSERV'. */
+  xmlserviceLibrary?: string
+  /** XMLSERVICE stored procedure name. Defaults to 'IPLUGR512K'. */
+  xmlserviceProcedure?: string
+}
+
+export type ProgramRunner<
+  TParams = Record<string, unknown>,
+  TResult = Record<string, unknown>,
+> = (params: TParams, timeout?: number) => Promise<TResult>
+
+export interface IfsFileMetadata {
+  exists: boolean
+  length: number
+}
+
+export interface IfsWriteStreamOptions {
+  append?: boolean
+  ccsid?: number
+}
+
+export interface Ifs {
+  createReadStream: (fileName: string | Promise<string>) => Readable
+  createWriteStream: (
+    fileName: string | Promise<string>,
+    options?: IfsWriteStreamOptions,
+  ) => Writable
+  listFiles: (folderName: string) => Promise<string[]>
+  moveFile: (fileName: string, newFileName: string) => Promise<boolean>
+  deleteFile: (fileName: string) => Promise<boolean>
+  fileMetadata: (fileName: string) => Promise<IfsFileMetadata>
+}
+
+export interface DataQOptions {
+  name: string
+  library?: string
+}
+
+export interface DataQPathOptions {
+  /** Data queue location, e.g. /QSYS.LIB/YOURLIBRARY.LIB/YOURDTAQ.DTAQ */
+  path: string
+}
+
+export interface DataQWaitOptions {
+  /**
+   * Seconds to wait for an entry. Defaults to 0, which does not wait. -1 waits
+   * until there is one, holding an ODBC connection the whole time.
+   */
+  wait?: number
+}
+
+/** A plain (sequential, non-keyed) data queue. */
+export interface DataQ {
+  write: (data: string) => Promise<void>
+  /**
+   * Removes the next entry from the queue and returns it. Resolves with null
+   * when there is no entry within the wait. Does not wait by default.
+   */
+  read: (params?: DataQWaitOptions) => Promise<string | null>
+  /**
+   * Returns the next entry without removing it from the queue. Resolves with
+   * null when there is no entry within the wait. Does not wait by default.
+   */
+  peek: (params?: DataQWaitOptions) => Promise<string | null>
+}
+
+export interface DataQReadOptions {
+  key: string
+  /**
+   * Seconds to wait for an entry. Defaults to -1 (wait indefinitely).
+   */
+  wait?: number
+  writeKeyLength?: number
+}
+
+export interface KeyedDataQResponse {
+  data: string
+  write: (data: string) => Promise<void>
+}
+
+/** A keyed data queue. */
+export interface KeyedDataQ {
+  write: (key: string, data: string) => Promise<void>
+  read(key: string): Promise<string>
+  read(
+    params: DataQReadOptions & { writeKeyLength: number },
+  ): Promise<KeyedDataQResponse>
+  read(params: DataQReadOptions): Promise<string>
+  read(params: DataQReadOptions | string): Promise<string | KeyedDataQResponse>
+}
+
 export type TransactionFn<T> = (transaction: BaseConnection) => Promise<T>
 
 export interface Connection extends BaseConnection {
   transaction: <T>(fn: TransactionFn<T>) => Promise<T>
+  defineProgram: <
+    TParams = Record<string, unknown>,
+    TResult = Record<string, unknown>,
+  >(
+    options: ProgramDefinitionOptions,
+  ) => ProgramRunner<TParams, TResult>
+  pgm: <TParams = Record<string, unknown>, TResult = Record<string, unknown>>(
+    programName: string,
+    paramsSchema: PgmParamType[],
+    libraryName?: string,
+  ) => ProgramRunner<TParams, TResult>
+  createDataQ: (options: DataQOptions | DataQPathOptions) => DataQ
+  createKeyedDataQ: (options: DataQOptions | DataQPathOptions) => KeyedDataQ
+  ifs: () => Ifs
   close: () => Promise<void>
 }

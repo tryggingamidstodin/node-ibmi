@@ -1,6 +1,6 @@
-# node-db2-odbc
+# node-ibmi
 
-IBM i / DB2 ODBC client for Node.js — a Java-free alternative to `node-jt400` built on top of `odbc` and the IBM i Access ODBC Driver.
+IBM i client for Node.js — a Java-free alternative to `node-jt400` built on top of `odbc` and the IBM i Access ODBC Driver.
 
 ## Requirements
 
@@ -65,7 +65,7 @@ npm install
 ## Usage
 
 ```ts
-import { pool, connect } from 'node-db2-odbc'
+import { pool, connect } from 'node-ibmi'
 
 const db = await pool({
   host: process.env.AS400_HOST,

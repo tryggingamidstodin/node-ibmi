@@ -9,7 +9,7 @@ import {
 } from './odbcAdapter.js'
 import { OdbcParam } from './params.js'
 
-const VALIDATION_SQL = 'SELECT 1 FROM SYSIBM.SYSDUMMY1'
+const VALIDATION_SQL = 'SELECT QSYS2.JOB_NAME AS JOB FROM SYSIBM.SYSDUMMY1'
 
 interface Waiter {
   resolve: (conn: OdbcConnectionLike) => void
@@ -71,6 +71,7 @@ export async function createOdbcPool(
   const idle: OdbcConnectionLike[] = []
   const waiters: Waiter[] = []
   const pendingCloses = new Set<Promise<void>>()
+  const jobNames = new WeakMap<OdbcConnectionLike, string>()
   let totalCount = 0
   let closed = false
 
@@ -96,7 +97,13 @@ export async function createOdbcPool(
 
   const isAlive = async (raw: OdbcConnectionLike): Promise<boolean> => {
     try {
-      await raw.query(VALIDATION_SQL)
+      const rows = (await raw.query<{ JOB?: unknown }>(
+        VALIDATION_SQL,
+      )) as OdbcResultLike<{ JOB?: unknown }>
+      const job = rows[0]?.JOB
+      if (typeof job === 'string' && job.trim()) {
+        jobNames.set(raw, job.trim())
+      }
       return true
     } catch (err) {
       logger.debug({ err }, 'Discarding dead pooled ODBC connection')
@@ -171,6 +178,17 @@ export async function createOdbcPool(
       }),
       callProcedure(catalog, schema, name, params) {
         return track(() => raw.callProcedure(catalog, schema, name, params))
+      },
+      ...(raw.cancel && {
+        cancel: () => {
+          if (released) {
+            return Promise.resolve()
+          }
+          return raw.cancel!()
+        },
+      }),
+      getJobName() {
+        return released ? undefined : jobNames.get(raw)
       },
       beginTransaction() {
         return track(() => raw.beginTransaction())

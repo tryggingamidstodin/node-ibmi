@@ -1,13 +1,17 @@
 import { createConnection, createPoolConnection } from './lib/connection.js'
 import { buildConnectionString } from './lib/connectionString.js'
-import { Db2OdbcError } from './lib/handleError.js'
+import type {
+  ChainedSqlError,
+  ErrorContext,
+  SqlErrorInfo,
+} from './lib/handleError.js'
 import { createDefaultLogger, type Logger } from './lib/logger.js'
 import { loadOdbcDriver, type OdbcPoolConfig } from './lib/odbcAdapter.js'
 import { createOdbcPool } from './lib/pool.js'
 import type {
   Connection,
   ConnectionConfig,
-  Db2OdbcOptions,
+  IbmiOptions,
   PoolConfig,
 } from './lib/types.js'
 
@@ -16,9 +20,8 @@ export {
   createConnection,
   createOdbcPool,
   createPoolConnection,
-  Db2OdbcError,
 }
-export type { Logger }
+export type { ChainedSqlError, ErrorContext, Logger, SqlErrorInfo }
 export * from './lib/types.js'
 export type {
   OdbcConnectionConfig,
@@ -33,7 +36,7 @@ export type {
 
 export async function connect(
   config: ConnectionConfig = {},
-  options: Db2OdbcOptions = {},
+  options: IbmiOptions = {},
 ): Promise<Connection> {
   const driver = await loadOdbcDriver()
   const connectionString = buildConnectionString(config)
@@ -43,7 +46,7 @@ export async function connect(
 
 export async function pool(
   config: PoolConfig = {},
-  options: Db2OdbcOptions = {},
+  options: IbmiOptions = {},
 ): Promise<Connection> {
   const driver = await loadOdbcDriver()
   const connectionString = buildConnectionString(config)
